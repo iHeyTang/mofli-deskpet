@@ -1,74 +1,98 @@
-# Mofli Deskpet (毛绒桌宠猫)
+<div align="center">
+  <img src="src-tauri/icons/128x128@2x.png" alt="Mofli Deskpet" width="96" height="96" />
+  <h1>Mofli Deskpet</h1>
+  <p>
+    <strong>一只蹲在屏幕角落、跟着你敲键盘点鼠标的毛绒桌宠猫</strong><br />
+    基于 <a href="https://github.com/iHeyTang/Mofli">Mofli</a> 与 Tauri v2 构建的 macOS / Windows 轻量级跨平台桌面宠物
+  </p>
 
-基于 [`@mofli/core`](https://www.npmjs.com/package/@mofli/core) 与 [`@mofli/grove`](https://www.npmjs.com/package/@mofli/grove) 构建的 **Tauri v2** 跨平台桌面宠物（macOS / Windows）。
+  <p>
+    <a href="https://github.com/iHeyTang/mofli-deskpet/releases">
+      <img src="https://img.shields.io/badge/Download-GitHub%20Releases-37664c?style=flat-square&logo=github" alt="Download on GitHub Releases" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-221f1b?style=flat-square" alt="macOS and Windows" />
+    <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Mofli-d87943?style=flat-square" alt="Built with Tauri v2 and Mofli" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-726b60?style=flat-square" alt="MIT License" />
+    </a>
+  </p>
+</div>
 
-## 核心特性
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="56%">
+        <img src="docs/images/showcase-typing.png" alt="毛绒桌宠猫实时联动键盘、鼠标与 3D 漂浮键帽" width="100%" />
+        <br />
+        <sub>实时敲键回弹 · 粉色猫爪肉垫 · 3D 漂浮键帽</sub>
+      </td>
+      <td align="center" width="44%">
+        <img src="docs/images/showcase-settings.png" alt="所见即所得设置面板与实时外观预览" width="100%" />
+        <br />
+        <sub>毛色 / 质感 / 饰品实时换装 · 键鼠微调</sub>
+      </td>
+    </tr>
+  </table>
+</div>
 
-- **袖珍毛绒猫形象**：内置 Mofli WebGL2 `fluffy` 毛绒材质 + 6 款毛色预设 + 自选毛色 + 5 种表面质感 + 12 款饰品，支持一键导入 `@mofli/studio` 导出的宠物 JSON。
-- **实时联动键鼠配件**：
-  - 迷你 2.5D 机械键盘：40 键独立深按高亮、垫片微弹反馈，以及尺寸可调（0%–180%）的立体漂浮键帽。
-  - 无线鼠标 + 软毡鼠垫：全局光标滑移、左右键高亮与点击水波纹、滚轮刻度转动。
-  - 毛绒肉垫猫爪：自动同步猫猫毛色与材质，抬爪露出粉色小肉垫，右手在打字与鼠标之间自然切换。
-- **隐私优先的原生全局监听**：
-  - **macOS**：原生 CoreGraphics 只读 `CGEventTap`（仅读物理键码，绝不记录输入文本；检测到 `IsSecureEventInputEnabled` 密码输入时自动静默）。
-  - **Windows**：原生 `WH_KEYBOARD_LL` / `WH_MOUSE_LL`（仅读虚拟键码与坐标）。
-- **所见即所得设置面板与自动更新**：点开设置时毛绒猫留在卡片正上方实时预览；内置 `tauri-plugin-updater` 支持签名自动检查与一键更新。
+## 为什么会喜欢它
 
----
+- **毛绒蓬松，随心换装**
+  内置 Mofli WebGL2 毛绒着色器，提供 **橘团猫、粉团猫、煤球猫、燕麦猫、薄荷猫、蓝莓猫** 6 款预设，支持自由取色、5 种表面质感（毛绒 / 丝绒 / 羊毛毡 / 黏土 / 极简）与 12 款饰品自由搭配，也支持一键导入 [`@mofli/studio`](https://www.npmjs.com/package/@mofli/studio) 导出的宠物 JSON。
+- **会跟着你敲字点鼠标的桌面工位**
+  - **2.5D 迷你机械键盘**：40 键独立下压高亮与垫片微弹；敲击时弹出清晰的立体漂浮键帽，大小可在 **0%–180%** 之间自由调节，也可开关字符显示。
+  - **无线鼠标与软毡垫**：实时同步全局光标移动、左右键点击波纹与滚轮刻度。
+  - **毛绒猫爪自动接力**：爪子自动同步猫猫毛色与材质，抬爪时露出粉色小肉垫；右爪会在敲键盘和扶鼠标之间自然切换。
+- **安静陪伴，不打扰工作**
+  眼神会轻轻追随你的指针，连续打字会开心回应，闲置一会儿就自动打盹；支持透明无边框置顶、自由拖动定位、**点击穿透模式**与系统托盘快捷控制。
+- **隐私优先，本地原生监听**
+  仅监听物理键位码与鼠标坐标用于驱动动画，**绝不记录、存储或上传任何输入内容**。在 macOS 密码输入框等安全输入场景下会自动静默。
 
-## 本地开发
+## 下载安装
 
-需要 Node.js >= 22 与 Rust >= 1.90（Tauri 2.12+）。
+前往 [GitHub Releases](https://github.com/iHeyTang/mofli-deskpet/releases) 下载对应系统的安装包：
+
+| 系统 | 推荐安装包 |
+| --- | --- |
+| **macOS (Apple Silicon / M 系列)** | `Mofli.Deskpet_*_aarch64.dmg` |
+| **macOS (Intel)** | `Mofli.Deskpet_*_x64.dmg` |
+| **Windows (x64)** | `Mofli.Deskpet_*_x64-setup.exe`（或 `.msi`） |
+
+<details>
+<summary><strong>macOS 首次启动与全局键鼠权限说明</strong></summary>
+
+1. **未公证提示处理**：当前早期版本尚未接入 Apple 开发者公证，将 `Mofli Deskpet.app` 拖入「应用程序」后，如系统提示“已损坏”或“无法验证开发者”，在终端执行一次：
+   ```bash
+   xattr -cr "/Applications/Mofli Deskpet.app"
+   ```
+2. **开启全局键鼠联动**：如希望切换到其他软件时猫猫也能跟着敲键盘，请在 **系统设置 → 隐私与安全性 → 输入监控** 中勾选 **Mofli Deskpet** 并重启应用。未授权时仍可正常显示并跟随鼠标移动。
+
+</details>
+
+<details>
+<summary><strong>Windows 首次启动说明</strong></summary>
+
+当前早期版本尚未接入商业代码签名证书，如安装或首次运行时弹出 Microsoft Defender SmartScreen 提示，点击「更多信息」→「仍要运行」即可。
+
+</details>
+
+## 从源码运行
+
+需要 Node.js >= 22 与 Rust >= 1.90：
 
 ```bash
+git clone https://github.com/iHeyTang/mofli-deskpet.git
+cd mofli-deskpet
 npm install
 
-# 1. 浏览器快速预览
+# 浏览器快速预览
 npm run dev
 
-# 2. 启动 Tauri 桌面宠窗口（如本机默认 Rust < 1.90，可前缀 RUSTUP_TOOLCHAIN=1.97.0）
+# 启动 Tauri 桌面宠窗口
 npm run tauri:dev
-
-# 3. 本地打包当前平台安装包
-npm run tauri:build
 ```
 
----
+## 致谢与协议
 
-## 独立仓库发布指南（GitHub Releases + 自动更新）
-
-### 1. 创建独立仓库并推送
-将本目录作为独立仓库推送到 GitHub（例如 `iHeyTang/mofli-deskpet`）：
-
-```bash
-git init
-git add .
-git commit -m "feat: initial Mofli Deskpet release"
-git branch -M main
-git remote add origin https://github.com/iHeyTang/mofli-deskpet.git
-git push -u origin main
-```
-
-> 如仓库路径不是 `iHeyTang/mofli-deskpet`，请同步修改 `src-tauri/tauri.conf.json` 中的 `plugins.updater.endpoints`。
-
-### 2. 开启客户端签名自动更新（一次性配置）
-```bash
-# 生成 minisign 公私钥对（私钥切勿提交到仓库！）
-npx tauri signer generate -w ~/.tauri/mofli-deskpet.key
-```
-
-1. 将生成的**公钥内容**填入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
-2. 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加：
-   - `TAURI_SIGNING_PRIVATE_KEY`：粘贴 `~/.tauri/mofli-deskpet.key` 文件内容
-   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：你设置的私钥密码（如留空则不填）
-3. （可选）配置 macOS Apple Developer 公证签名 Secrets：`APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`。
-
-### 3. 打 Tag 自动出双端安装包
-同步更新 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的版本号后：
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-GitHub Actions（`.github/workflows/release.yml`）会自动构建 **macOS Apple Silicon `.dmg`、macOS Intel `.dmg`、Windows `.exe` / `.msi`**，并在配置好签名密钥时自动生成 `latest.json` 上传到 GitHub Release 草稿。确认后点击 Publish 即可对外发布！
+- 宠物驱动引擎与毛绒猫形象基于 [`@mofli/core`](https://www.npmjs.com/package/@mofli/core) 与 [`@mofli/grove`](https://www.npmjs.com/package/@mofli/grove)。
+- 本项目以 [MIT License](LICENSE) 开源，第三方依赖及 Bloub 原始 MIT 署名声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
