@@ -54,15 +54,38 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
-      - name: Determine Tauri build args
+      - name: Determine Tauri build args and optional signing env
         id: build_args
         shell: bash
         env:
-          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          _TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          _TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          _APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           EXTRA=""
-          if [ "$HAS_UPDATER_KEY" = "true" ]; then
+          if [ -n "$_TAURI_SIGNING_PRIVATE_KEY" ]; then
             EXTRA="--config src-tauri/tauri.updater.conf.json"
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY<<EOF_KEY"
+              printf '%s\n' "$_TAURI_SIGNING_PRIVATE_KEY"
+              echo "EOF_KEY"
+            } >> "$GITHUB_ENV"
+            if [ -n "$_TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$_TAURI_SIGNING_PRIVATE_KEY_PASSWORD" >> "$GITHUB_ENV"
+            fi
+          fi
+          if [ -n "$_APPLE_CERTIFICATE" ]; then
+            echo "APPLE_CERTIFICATE=$_APPLE_CERTIFICATE" >> "$GITHUB_ENV"
+            [ -n "$_APPLE_CERTIFICATE_PASSWORD" ] && echo "APPLE_CERTIFICATE_PASSWORD=$_APPLE_CERTIFICATE_PASSWORD" >> "$GITHUB_ENV"
+            [ -n "$_APPLE_SIGNING_IDENTITY" ] && echo "APPLE_SIGNING_IDENTITY=$_APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            [ -n "$_APPLE_ID" ] && echo "APPLE_ID=$_APPLE_ID" >> "$GITHUB_ENV"
+            [ -n "$_APPLE_PASSWORD" ] && echo "APPLE_PASSWORD=$_APPLE_PASSWORD" >> "$GITHUB_ENV"
+            [ -n "$_APPLE_TEAM_ID" ] && echo "APPLE_TEAM_ID=$_APPLE_TEAM_ID" >> "$GITHUB_ENV"
           fi
           ARGS=$(echo "${{ matrix.args }} $EXTRA" | xargs)
           echo "args=$ARGS" >> "$GITHUB_OUTPUT"
@@ -71,15 +94,6 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Optional Apple Developer signing & notarization secrets:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
           releaseName: "Mofli Deskpet __VERSION__"
