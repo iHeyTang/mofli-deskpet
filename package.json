@@ -1,0 +1,29 @@
+{
+  "name": "mofli-deskpet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform Tauri v2 desktop pet built on Mofli with reactive keyboard, mouse, and fluffy cat paws",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 14520",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 14520",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
+  },
+  "dependencies": {
+    "@mofli/core": "^0.3.0",
+    "@mofli/grove": "^0.3.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.10.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.0"
+  }
+}

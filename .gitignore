@@ -1,0 +1,17 @@
+# Dependencies & build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+
+# Signing keys (never commit private keys!)
+*.key
+*.p12
+*.pem

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSInputMonitoringUsageDescription</key>
+  <string>Mofli Deskpet 仅读取按键物理位置与鼠标坐标以驱动毛绒猫的敲键与视线动画，绝不记录或上传任何输入字符与密码。</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 Mofli contributors. MIT License.</string>
+</dict>
+</plist>

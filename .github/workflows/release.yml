@@ -1,0 +1,102 @@
+name: Release Mofli Deskpet
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest
+            args: "--target x86_64-apple-darwin"
+          - platform: windows-latest
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      - name: Determine Tauri build args
+        id: build_args
+        shell: bash
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          EXTRA=""
+          if [ "$HAS_UPDATER_KEY" = "true" ]; then
+            EXTRA="--config src-tauri/tauri.updater.conf.json"
+          fi
+          ARGS=$(echo "${{ matrix.args }} $EXTRA" | xargs)
+          echo "args=$ARGS" >> "$GITHUB_OUTPUT"
+
+      - name: Build and upload Tauri installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional Apple Developer signing & notarization secrets:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+          releaseName: "Mofli Deskpet __VERSION__"
+          releaseBody: |
+            ## Mofli Deskpet
+
+            基于 Mofli 引擎构建的跨平台毛绒桌宠猫，支持全局键鼠实时联动、漂浮键帽、自定义外观与 `@mofli/studio` 配置导入。
+
+            ### 下载说明
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `*_aarch64.dmg`
+            - **macOS (Intel)**：下载 `*_x64.dmg`
+            - **Windows (64-bit)**：下载 `*_x64-setup.exe` 或 `*_x64_en-US.msi`
+
+            ### macOS 首次使用提示
+            - 若安装包尚未配置 Apple 公证签名，首次打开前可在终端运行 `xattr -cr "/Applications/Mofli Deskpet.app"` 后双击启动。
+            - 如需响应全局键盘按键，请在「系统设置 → 隐私与安全性 → 输入监控」中勾选 **Mofli Deskpet**（仅读取按键物理位置，绝不记录输入字符，密码输入框自动静默）。
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          args: ${{ steps.build_args.outputs.args }}
