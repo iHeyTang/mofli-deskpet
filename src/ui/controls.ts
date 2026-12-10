@@ -1,40 +1,54 @@
 import type { BodyMaterial } from "@mofli/grove/rigs/bloub";
-import type { DeskSnapshot } from "../desk/input-state.js";
 import {
+  ACCESSORY_CATEGORIES,
+  ALL_ACCESSORIES,
+  BASE_SKIN_OPTIONS,
+  BODY_COLOR_SWATCHES,
+  EYE_STYLE_OPTIONS,
   FLUFFY_CAT_PRESETS,
   MATERIAL_OPTIONS,
-  QUICK_ACCESSORIES,
+  MOFLI_OFFICIAL_PRESETS,
+  SHAPE_OPTIONS,
+  applySavedPreset,
+  deleteSavedPreset,
   resolveExclusiveAttachments,
+  suggestPresetName,
+  upsertSavedPreset,
+  type AccessoryCategoryId,
 } from "../pet/presets.js";
+import {
+  getAccessoryThumbnailSvg,
+  getPresetThumbnailSvg,
+} from "../pet/thumbnails.js";
 import type {
   AppMetaInfo,
+  CharacterPreset,
   DeskSettings,
   InputPermissionStatus,
   UpdateState,
 } from "../types.js";
 
-export interface ControlsCallbacks {
+export type WorkshopTab = "appearance" | "desk" | "prefs";
+type AppearanceSubTab = "presets" | "style" | "accessories";
+type PresetGroupTab = "cat" | "mofli" | "saved";
+
+export interface WorkshopCallbacks {
   onChange(next: DeskSettings): void;
   onImportJson(text: string): void;
   onClearCustom(): void;
   onRequestPermission(): void;
   onOpenSettings(): void;
+  onToggleAutostart(enabled: boolean): Promise<boolean>;
+  onDemoPrivacy(): void;
   onCheckUpdate(): void;
   onInstallUpdate(): void;
-  onSleepToggle(): void;
   onPetDemo(): void;
-  onSimulateKeyBurst(): void;
-  onDrawerToggle?(open: boolean): void;
+  onResetPosition(): void;
+  onClose(): void;
+  onStartDrag?(): void;
 }
 
-type SettingsTab = "appearance" | "desk" | "prefs";
-
 const ICONS = {
-  settings: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>`,
-  moon: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 9.8A5.2 5.2 0 1 1 6.2 3.2a4.1 4.1 0 0 0 6.6 6.6Z"/></svg>`,
-  sun: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 2v1.3M8 12.7V14M2 8h1.3M12.7 8H14M3.8 3.8l.9.9M11.3 11.3l.9.9M12.2 3.8l-.9.9M4.7 11.3l-.9.9"/></svg>`,
-  unlock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.8"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 4.8-.9"/></svg>`,
-  lock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.8"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9"/></svg>`,
   keyboard: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="3.8" width="12.4" height="8.4" rx="2"/><path d="M4.4 6.5h.6M7 6.5h.6M9.6 6.5h.6M11.6 6.5h.2M4.4 9.3h7.2"/></svg>`,
   mouse: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="2" width="7" height="12" rx="3.5"/><path d="M8 2v4.5M4.6 6.5h6.8"/></svg>`,
   paw: `<svg viewBox="0 0 16 16" fill="currentColor"><ellipse cx="8" cy="10.4" rx="3.3" ry="2.5"/><circle cx="4.3" cy="6.6" r="1.3"/><circle cx="6.7" cy="4.7" r="1.35"/><circle cx="9.3" cy="4.7" r="1.35"/><circle cx="11.7" cy="6.6" r="1.3"/></svg>`,
@@ -42,10 +56,15 @@ const ICONS = {
   desk: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5h12M3.2 6.5v5.5M12.8 6.5v5.5"/></svg>`,
   eye: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.3-3.8 6.2-3.8S14.2 8 14.2 8s-2.3 3.8-6.2 3.8S1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.6"/></svg>`,
   upload: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10.5V3.2M5.2 5.8 8 3l2.8 2.8M2.8 11.2v1.2A1.2 1.2 0 0 0 4 13.6h8a1.2 1.2 0 0 0 1.2-1.2v-1.2"/></svg>`,
+  bookmark: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.6h8a1 1 0 0 1 1 1v10.2L8 10.7l-5 3.1V3.6a1 1 0 0 1 1-1Z"/></svg>`,
   heart: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.3S2.6 9.8 2.6 5.9a3 3 0 0 1 5.4-1.8 3 3 0 0 1 5.4 1.8c0 3.9-5.4 7.4-5.4 7.4Z"/></svg>`,
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
   palette: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2a6 6 0 1 0 0 12h1.2a1.6 1.6 0 0 0 1.1-2.7 1.5 1.5 0 0 1 1-2.5H12a2 2 0 0 0 2-2A4.8 4.8 0 0 0 8 2Z"/><circle cx="5.4" cy="6.6" r=".7" fill="currentColor"/><circle cx="8" cy="4.8" r=".7" fill="currentColor"/><circle cx="10.6" cy="6.2" r=".7" fill="currentColor"/></svg>`,
   sliders: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="var(--paper)"/><circle cx="10.5" cy="8" r="1.4" fill="var(--paper)"/><circle cx="6.8" cy="11.5" r="1.4" fill="var(--paper)"/></svg>`,
+  sparkles: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l1.2 3.3L12.5 6.5 9.2 7.7 8 11 6.8 7.7 3.5 6.5l3.3-1.2L8 2Z"/><path d="M12.6 10.6l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6.6-1.4Z"/></svg>`,
+  reset: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2"/><path d="M3 3v3.2h3.2"/></svg>`,
+  power: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4v4.8"/><path d="M4.6 4.4a5.2 5.2 0 1 0 6.8 0"/></svg>`,
+  check: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 8.3 6.5 11.4 12.6 5.1"/></svg>`,
 } as const;
 
 type IconName = keyof typeof ICONS;
@@ -57,86 +76,95 @@ function makeIcon(name: IconName): HTMLSpanElement {
   return span;
 }
 
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|Macintosh/i.test(navigator.platform || navigator.userAgent);
+
 /**
- * Sleek macOS-native frosted paper workshop popover paired with a live cat stage above.
- * Hover bar uses crisp monochrome SVG icons; settings card splits into 3 uncluttered tabs:
- * 外观 (Appearance) · 键鼠 (Desk & Keys) · 偏好 (Behavior & Privacy).
+ * Calm, spacious two-column Mofli Creature Workshop UI.
+ * - In Tauri desktop: fills the dedicated centered 720x540 native Settings window (authentic OS shadow, zero clipping).
+ * - In Browser preview: renders as a centered floating 720x540 modal with smooth spring enter/exit transitions.
  */
-export class DeskControlsUI {
+export class DeskWorkshopUI {
   readonly root: HTMLDivElement;
-  private shell: HTMLElement;
-  private pill: HTMLDivElement;
-  private drawer: HTMLDivElement;
-  private open = false;
-  private activeTab: SettingsTab = "appearance";
+  readonly previewStageMount: HTMLDivElement;
+  private card: HTMLDivElement;
+  private mode: "window" | "modal";
+  private activeTab: WorkshopTab = "appearance";
+  private activeSubTab: AppearanceSubTab = "presets";
+  private activePresetGroup: PresetGroupTab = "cat";
+  private activeAccCategory: AccessoryCategoryId = "all";
+  private saveBarOpen = false;
+  private closing = false;
   private settings: DeskSettings;
   private permission: InputPermissionStatus | null = null;
-  private appMeta: AppMetaInfo = { version: "0.1.0", updaterConfigured: false };
+  private appMeta: AppMetaInfo = { version: "0.1.1", updaterConfigured: false };
   private updateState: UpdateState = { kind: "idle" };
-  private callbacks: ControlsCallbacks;
-  private isTauri: boolean;
+  private callbacks: WorkshopCallbacks;
 
   private statsPill!: HTMLSpanElement;
+  private outfitSummary!: HTMLDivElement;
   private permBox!: HTMLDivElement;
   private updateBox!: HTMLDivElement;
   private statusToast!: HTMLDivElement;
   private fileInput!: HTMLInputElement;
   private colorInput!: HTMLInputElement;
-  private sleepBtn!: HTMLButtonElement;
-  private lockBtn!: HTMLButtonElement;
-  private tabButtons = new Map<SettingsTab, HTMLButtonElement>();
-  private tabPanels = new Map<SettingsTab, HTMLDivElement>();
+  private tabButtons = new Map<WorkshopTab, HTMLButtonElement>();
+  private tabPanels = new Map<WorkshopTab, HTMLDivElement>();
+  private subTabBtns = new Map<AppearanceSubTab, HTMLButtonElement>();
+  private subTabPanels = new Map<AppearanceSubTab, HTMLDivElement>();
+  private presetGroupBtns = new Map<PresetGroupTab, HTMLButtonElement>();
+  private presetGridHost!: HTMLDivElement;
+  private saveBarEl!: HTMLDivElement;
+  private saveNameInput!: HTMLInputElement;
+  private accCatBtns = new Map<AccessoryCategoryId, HTMLButtonElement>();
+  private accGridHost!: HTMLDivElement;
+  private accTabBadge!: HTMLSpanElement;
+  private accCountBadge!: HTMLSpanElement;
+  private clearAccBtn!: HTMLButtonElement;
+  private autostartInput!: HTMLInputElement;
+  private autostartEnabled = false;
+  private toastTimer: number | null = null;
 
   constructor(
     parent: HTMLElement,
     initialSettings: DeskSettings,
-    isTauri: boolean,
-    callbacks: ControlsCallbacks,
+    mode: "window" | "modal",
+    callbacks: WorkshopCallbacks,
   ) {
-    this.shell = parent;
+    this.mode = mode;
     this.settings = structuredClone(initialSettings);
-    this.isTauri = isTauri;
     this.callbacks = callbacks;
 
-    this.root = document.createElement("div");
-    this.root.className = "desk-ui-root";
-    this.root.setAttribute("data-ui-interactive", "true");
-
-    // Compact centered hover pill (clean SVG icons, zero emoji clutter)
-    this.pill = document.createElement("div");
-    this.pill.className = "hover-pill";
-    this.pill.setAttribute("data-ui-interactive", "true");
-
-    const settingsBtn = this.makePillButton("settings", "设置", () =>
-      this.toggle(),
-    );
-    this.sleepBtn = this.makePillButton("moon", "打盹", () =>
-      this.callbacks.onSleepToggle(),
-    );
-    this.lockBtn = this.makePillButton("unlock", "穿透", () => {
-      this.emit({
-        ...this.settings,
-        clickThrough: !this.settings.clickThrough,
-      });
-    });
-
-    this.pill.append(settingsBtn, this.sleepBtn);
-    if (this.isTauri) {
-      this.pill.append(this.lockBtn);
-    } else {
-      const burstBtn = this.makePillButton("keyboard", "试打字", () =>
-        this.callbacks.onSimulateKeyBurst(),
-      );
-      this.pill.append(burstBtn);
+    if (
+      this.settings.savedPresets.some((p) => p.id === this.settings.presetId)
+    ) {
+      this.activePresetGroup = "saved";
+    } else if (
+      MOFLI_OFFICIAL_PRESETS.some((p) => p.id === this.settings.presetId)
+    ) {
+      this.activePresetGroup = "mofli";
     }
 
-    this.drawer = document.createElement("div");
-    this.drawer.className = "settings-drawer";
-    this.drawer.setAttribute("data-ui-interactive", "true");
-    this.drawer.hidden = true;
+    this.root = document.createElement("div");
+    this.root.className = `workshop-backdrop mode-${mode}${IS_MAC && mode === "window" ? " mac-overlay" : ""}`;
+    if (mode === "modal") {
+      this.root.hidden = true;
+      this.root.addEventListener("mousedown", (e) => {
+        if (e.target === this.root) {
+          this.requestClose();
+        }
+      });
+    }
+
+    this.card = document.createElement("div");
+    this.card.className = "workshop-shell";
+
+    this.previewStageMount = document.createElement("div");
+    this.previewStageMount.className = "workshop-stage-mount";
 
     this.statusToast = document.createElement("div");
-    this.statusToast.className = "status-toast";
+    this.statusToast.className = "workshop-toast";
     this.statusToast.hidden = true;
 
     this.fileInput = document.createElement("input");
@@ -165,66 +193,173 @@ export class DeskControlsUI {
     this.colorInput.addEventListener("input", () => {
       this.emit({
         ...this.settings,
+        presetId: "custom",
         customConfig: null,
         bodyColor: this.colorInput.value,
       });
     });
 
-    // Close drawer cleanly on Escape key
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.open) {
-        this.toggle(false);
+      if (e.key !== "Escape") return;
+      if (this.mode === "modal" && this.root.hidden) return;
+      if (this.saveBarOpen) {
+        e.preventDefault();
+        this.setSaveBarOpen(false);
+        return;
       }
+      this.requestClose();
     });
 
-    this.buildDrawer();
+    this.buildLayout();
     this.root.append(
-      this.pill,
-      this.drawer,
+      this.card,
       this.statusToast,
       this.fileInput,
       this.colorInput,
     );
     parent.append(this.root);
+
+    if (mode === "window") {
+      this.playEnterAnimation();
+    }
   }
 
-  private makePillButton(
-    icon: IconName,
-    label: string,
-    onClick: () => void,
-  ): HTMLButtonElement {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "pill-btn";
-    const text = document.createElement("span");
-    text.textContent = label;
-    btn.append(makeIcon(icon), text);
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      onClick();
-    });
-    return btn;
+  isOpen(): boolean {
+    return this.mode === "window" ? true : !this.root.hidden;
   }
 
-  private setPillContent(btn: HTMLButtonElement, icon: IconName, label: string) {
-    const iconSpan = btn.querySelector(".ui-icon");
-    const textSpan = btn.querySelector("span:last-child");
-    if (iconSpan) iconSpan.innerHTML = ICONS[icon];
-    if (textSpan) textSpan.textContent = label;
+  openModal(tab?: WorkshopTab) {
+    if (this.mode !== "modal") return;
+    if (tab) this.setTab(tab);
+    this.closing = false;
+    this.root.hidden = false;
+    this.syncState();
+    this.playEnterAnimation();
+  }
+
+  playEnterAnimation() {
+    this.closing = false;
+    this.root.classList.remove("is-closing");
+    this.card.classList.remove("is-entering");
+    // Force reflow so re-opening replays the smooth spring animation cleanly
+    void this.card.offsetWidth;
+    this.card.classList.add("is-entering");
+  }
+
+  requestClose() {
+    if (this.closing) return;
+    this.closing = true;
+    this.setSaveBarOpen(false);
+    this.root.classList.add("is-closing");
+    window.setTimeout(() => {
+      this.closing = false;
+      this.root.classList.remove("is-closing");
+      if (this.mode === "modal") {
+        this.root.hidden = true;
+      }
+      this.callbacks.onClose();
+    }, 165);
+  }
+
+  setTab(tab: WorkshopTab) {
+    this.activeTab = tab;
+    for (const [id, btn] of this.tabButtons) {
+      btn.classList.toggle("active", id === tab);
+    }
+    for (const [id, panel] of this.tabPanels) {
+      const show = id === tab;
+      panel.hidden = !show;
+      if (show) {
+        panel.classList.remove("panel-enter");
+        void panel.offsetWidth;
+        panel.classList.add("panel-enter");
+      }
+    }
+  }
+
+  private setSubTab(sub: AppearanceSubTab) {
+    this.activeSubTab = sub;
+    for (const [id, btn] of this.subTabBtns) {
+      btn.classList.toggle("active", id === sub);
+    }
+    for (const [id, panel] of this.subTabPanels) {
+      const show = id === sub;
+      panel.hidden = !show;
+      if (show) {
+        panel.classList.remove("panel-enter");
+        void panel.offsetWidth;
+        panel.classList.add("panel-enter");
+      }
+    }
+  }
+
+  private setPresetGroup(group: PresetGroupTab) {
+    this.activePresetGroup = group;
+    for (const [id, btn] of this.presetGroupBtns) {
+      btn.classList.toggle("active", id === group);
+    }
+    this.renderPresetGrid();
+  }
+
+  private setAccCategory(cat: AccessoryCategoryId) {
+    this.activeAccCategory = cat;
+    for (const [id, btn] of this.accCatBtns) {
+      btn.classList.toggle("active", id === cat);
+    }
+    this.renderAccessoryGrid();
+  }
+
+  private setSaveBarOpen(open: boolean) {
+    this.saveBarOpen = open;
+    if (!this.saveBarEl) return;
+    this.saveBarEl.hidden = !open;
+    if (open && this.saveNameInput) {
+      this.saveNameInput.value = "";
+      this.saveNameInput.placeholder = suggestPresetName(this.settings);
+      window.setTimeout(() => this.saveNameInput.focus(), 15);
+    }
+  }
+
+  private handleSaveCurrentPreset() {
+    const { next, saved, updated } = upsertSavedPreset(
+      this.settings,
+      this.saveNameInput?.value ?? "",
+    );
+    this.setSaveBarOpen(false);
+    this.activeTab = "appearance";
+    this.activeSubTab = "presets";
+    this.activePresetGroup = "saved";
+    this.setTab("appearance");
+    this.setSubTab("presets");
+    this.emit(next);
+    this.showToast(
+      updated ? `已更新预设「${saved.name}」` : `已保存预设「${saved.name}」`,
+    );
   }
 
   private emit(next: DeskSettings) {
     this.settings = structuredClone(next);
-    this.syncDrawerState();
+    this.syncState();
     this.callbacks.onChange(this.settings);
   }
 
   setSettings(next: DeskSettings) {
     this.settings = structuredClone(next);
-    this.syncDrawerState();
+    this.syncState();
   }
 
   setPermission(status: InputPermissionStatus) {
+    const prev = this.permission;
+    if (
+      prev &&
+      prev.platform === status.platform &&
+      prev.granted === status.granted &&
+      prev.secureInputActive === status.secureInputActive &&
+      prev.hookRunning === status.hookRunning &&
+      prev.note === status.note
+    ) {
+      return;
+    }
     this.permission = status;
     this.renderPermissionBox();
   }
@@ -239,98 +374,185 @@ export class DeskControlsUI {
     this.renderUpdateBox();
   }
 
-  openTab(tab: SettingsTab) {
-    this.setTab(tab);
-    this.toggle(true);
-  }
-
-  updateTelemetry(snapshot: DeskSnapshot, mode: string) {
-    if (this.statsPill) {
-      const modeText =
-        mode === "sleeping"
-          ? "打盹"
-          : mode === "typing-fast"
-            ? "疾走"
-            : mode === "celebrate"
-              ? "开心"
-              : "值班";
-      this.statsPill.textContent = `${modeText} · ${snapshot.kpm} 键/分 · ${snapshot.sessionKeyCount}键`;
+  setAutostart(enabled: boolean) {
+    this.autostartEnabled = enabled;
+    if (this.autostartInput) {
+      this.autostartInput.checked = enabled;
     }
-    this.setPillContent(
-      this.sleepBtn,
-      mode === "sleeping" ? "sun" : "moon",
-      mode === "sleeping" ? "唤醒" : "打盹",
-    );
   }
 
-  toggle(force?: boolean) {
-    const next = force !== undefined ? force : !this.open;
-    if (next === this.open) return;
-    this.open = next;
-    this.drawer.hidden = !this.open;
-    this.root.classList.toggle("drawer-open", this.open);
-    this.shell.classList.toggle("drawer-open", this.open);
-    if (this.open) this.syncDrawerState();
-    this.callbacks.onDrawerToggle?.(this.open);
-  }
-
-  isOpen() {
-    return this.open;
+  updateTelemetry(kpm: number, sessionKeyCount: number, mode: string) {
+    if (!this.statsPill) return;
+    if (mode === "privacy") {
+      this.statsPill.textContent = "捂眼防窥 · 已暂停监听";
+      return;
+    }
+    const modeText =
+      mode === "sleeping"
+        ? "打盹"
+        : mode === "typing-fast"
+          ? "疾走"
+          : mode === "celebrate"
+            ? "开心"
+            : "值班";
+    this.statsPill.textContent = `${modeText} · ${kpm} 键/分 · ${sessionKeyCount}键`;
   }
 
   showToast(message: string) {
     this.statusToast.textContent = message;
     this.statusToast.hidden = false;
-    window.setTimeout(() => {
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
       this.statusToast.hidden = true;
-    }, 2600);
+      this.toastTimer = null;
+    }, 2500);
   }
 
-  private setTab(tab: SettingsTab) {
-    this.activeTab = tab;
-    for (const [id, btn] of this.tabButtons) {
-      btn.classList.toggle("active", id === tab);
-    }
-    for (const [id, panel] of this.tabPanels) {
-      panel.hidden = id !== tab;
-    }
+  private bindDragRegion(el: HTMLElement) {
+    el.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button, input, a, label")) return;
+      this.callbacks.onStartDrag?.();
+    });
   }
 
-  private buildDrawer() {
-    this.drawer.innerHTML = "";
+  private buildLayout() {
+    this.card.innerHTML = "";
     this.tabButtons.clear();
     this.tabPanels.clear();
+    this.subTabBtns.clear();
+    this.subTabPanels.clear();
+    this.presetGroupBtns.clear();
+    this.accCatBtns.clear();
 
-    // Header: Title + compact telemetry badge + close button
-    const header = document.createElement("div");
-    header.className = "drawer-header";
+    // ================= LEFT RAIL: Live Studio Showcase =================
+    const sidebar = document.createElement("aside");
+    sidebar.className = "workshop-sidebar";
 
-    const brand = document.createElement("div");
-    brand.className = "drawer-brand";
-    const title = document.createElement("span");
-    title.className = "drawer-title";
-    title.textContent = "Mofli 桌宠";
+    const dragHeader = document.createElement("div");
+    dragHeader.className = "sidebar-drag-head";
+    this.bindDragRegion(dragHeader);
+
+    const brandTitle = document.createElement("div");
+    brandTitle.className = "workshop-brand-title";
+    brandTitle.textContent = "Mofli 桌宠工坊";
+
     this.statsPill = document.createElement("span");
     this.statsPill.className = "drawer-stats-pill";
-    this.statsPill.textContent = "值班 · 0 键/分";
-    brand.append(title, this.statsPill);
+    this.statsPill.textContent = "值班 · 0 键/分 · 0键";
 
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "icon-close-btn";
-    closeBtn.setAttribute("aria-label", "关闭设置");
-    closeBtn.append(makeIcon("close"));
-    closeBtn.addEventListener("click", () => this.toggle(false));
+    const brandBlock = document.createElement("div");
+    brandBlock.className = "sidebar-brand-block";
+    this.bindDragRegion(brandBlock);
+    brandBlock.append(brandTitle, this.statsPill);
 
-    header.append(brand, closeBtn);
+    // Live interactive showcase stage frame
+    const stageCard = document.createElement("div");
+    stageCard.className = "studio-stage-card";
+    stageCard.append(this.previewStageMount);
 
-    // Segmented 3-tab bar
+    this.outfitSummary = document.createElement("div");
+    this.outfitSummary.className = "outfit-summary-pill";
+    stageCard.append(this.outfitSummary);
+
+    // Inline save preset bar (appears right under preview card!)
+    this.saveBarEl = document.createElement("div");
+    this.saveBarEl.className = "save-preset-bar";
+    this.saveBarEl.hidden = true;
+
+    this.saveNameInput = document.createElement("input");
+    this.saveNameInput.type = "text";
+    this.saveNameInput.maxLength = 24;
+    this.saveNameInput.className = "save-preset-input";
+    this.saveNameInput.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.handleSaveCurrentPreset();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        this.setSaveBarOpen(false);
+      }
+    });
+
+    const saveRowBtns = document.createElement("div");
+    saveRowBtns.className = "save-bar-actions";
+    const confirmSaveBtn = document.createElement("button");
+    confirmSaveBtn.type = "button";
+    confirmSaveBtn.className = "save-bar-btn primary";
+    confirmSaveBtn.textContent = "确认保存";
+    confirmSaveBtn.addEventListener("click", () =>
+      this.handleSaveCurrentPreset(),
+    );
+    const cancelSaveBtn = document.createElement("button");
+    cancelSaveBtn.type = "button";
+    cancelSaveBtn.className = "save-bar-btn";
+    cancelSaveBtn.textContent = "取消";
+    cancelSaveBtn.addEventListener("click", () => this.setSaveBarOpen(false));
+    saveRowBtns.append(confirmSaveBtn, cancelSaveBtn);
+    this.saveBarEl.append(this.saveNameInput, saveRowBtns);
+
+    // Left rail quick action buttons
+    const railActions = document.createElement("div");
+    railActions.className = "rail-actions";
+
+    const savePresetBtn = document.createElement("button");
+    savePresetBtn.type = "button";
+    savePresetBtn.className = "action-btn primary full-width";
+    savePresetBtn.append(
+      makeIcon("bookmark"),
+      document.createTextNode("保存当前预设"),
+    );
+    savePresetBtn.addEventListener("click", () => {
+      this.setSaveBarOpen(!this.saveBarOpen);
+    });
+
+    const secondaryRow = document.createElement("div");
+    secondaryRow.className = "rail-secondary-row";
+
+    const petBtn = document.createElement("button");
+    petBtn.type = "button";
+    petBtn.className = "action-btn subtle";
+    petBtn.append(makeIcon("heart"), document.createTextNode("摸摸头"));
+    petBtn.addEventListener("click", () => this.callbacks.onPetDemo());
+
+    const importBtn = document.createElement("button");
+    importBtn.type = "button";
+    importBtn.className = "action-btn subtle";
+    importBtn.append(makeIcon("upload"), document.createTextNode("导入 JSON"));
+    importBtn.addEventListener("click", () => this.fileInput.click());
+
+    secondaryRow.append(petBtn, importBtn);
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "action-btn subtle full-width";
+    clearBtn.dataset.clearCustom = "true";
+    clearBtn.textContent = "恢复默认形象";
+    clearBtn.addEventListener("click", () => {
+      this.callbacks.onClearCustom();
+      this.showToast("已恢复默认形象");
+    });
+
+    railActions.append(savePresetBtn, this.saveBarEl, secondaryRow, clearBtn);
+
+    sidebar.append(dragHeader, brandBlock, stageCard, railActions);
+
+    // ================= RIGHT COLUMN: Calm Inspector =================
+    const mainPane = document.createElement("main");
+    mainPane.className = "workshop-main";
+
+    const topBar = document.createElement("header");
+    topBar.className = "workshop-topbar";
+    this.bindDragRegion(topBar);
+
     const tabBar = document.createElement("div");
     tabBar.className = "segmented-tabs";
-    const tabs: { id: SettingsTab; icon: IconName; label: string }[] = [
-      { id: "appearance", icon: "palette", label: "外观" },
-      { id: "desk", icon: "keyboard", label: "键鼠" },
-      { id: "prefs", icon: "sliders", label: "偏好" },
+    const tabs: { id: WorkshopTab; icon: IconName; label: string }[] = [
+      { id: "appearance", icon: "palette", label: "外观工坊" },
+      { id: "desk", icon: "keyboard", label: "键鼠桌搭" },
+      { id: "prefs", icon: "sliders", label: "偏好与更新" },
     ];
     for (const t of tabs) {
       const btn = document.createElement("button");
@@ -344,8 +566,17 @@ export class DeskControlsUI {
       tabBar.append(btn);
     }
 
-    const body = document.createElement("div");
-    body.className = "drawer-body";
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "done-close-btn";
+    doneBtn.setAttribute("aria-label", "关闭工坊");
+    doneBtn.append(makeIcon("close"));
+    doneBtn.addEventListener("click", () => this.requestClose());
+
+    topBar.append(tabBar, doneBtn);
+
+    const content = document.createElement("div");
+    content.className = "workshop-content";
 
     const appearancePanel = this.buildAppearanceTab();
     const deskPanel = this.buildDeskTab();
@@ -355,11 +586,13 @@ export class DeskControlsUI {
     this.tabPanels.set("desk", deskPanel);
     this.tabPanels.set("prefs", prefsPanel);
 
-    body.append(appearancePanel, deskPanel, prefsPanel);
-    this.drawer.append(header, tabBar, body);
+    content.append(appearancePanel, deskPanel, prefsPanel);
+    mainPane.append(topBar, content);
+
+    this.card.append(sidebar, mainPane);
 
     this.setTab(this.activeTab);
-    this.syncDrawerState();
+    this.syncState();
     this.renderPermissionBox();
     this.renderUpdateBox();
   }
@@ -368,51 +601,185 @@ export class DeskControlsUI {
     const panel = document.createElement("div");
     panel.className = "tab-panel";
 
-    // Coat presets + custom color swatch
-    const presetHeader = this.sectionHead("毛色预设");
+    // Calm 3-pill sub-navigation so each view breathes with ZERO clutter
+    const subNav = document.createElement("div");
+    subNav.className = "workshop-subnav";
+
+    const subDefs: { id: AppearanceSubTab; label: string; withBadge?: boolean }[] = [
+      { id: "presets", label: "预设库" },
+      { id: "style", label: "形态与材质" },
+      { id: "accessories", label: "全部饰品", withBadge: true },
+    ];
+    for (const s of subDefs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "subnav-pill";
+      btn.dataset.subTab = s.id;
+      const lbl = document.createElement("span");
+      lbl.textContent = s.label;
+      btn.append(lbl);
+      if (s.withBadge) {
+        this.accTabBadge = document.createElement("span");
+        this.accTabBadge.className = "subnav-badge";
+        btn.append(this.accTabBadge);
+      }
+      btn.addEventListener("click", () => this.setSubTab(s.id));
+      this.subTabBtns.set(s.id, btn);
+      subNav.append(btn);
+    }
+    panel.append(subNav);
+
+    // --- Sub-view 1: Presets Library (毛绒猫 / Mofli全套 / 我的预设) ---
+    const presetsView = document.createElement("div");
+    presetsView.className = "sub-panel";
+
+    const groupRow = document.createElement("div");
+    groupRow.className = "preset-group-header";
+
+    const groupBar = document.createElement("div");
+    groupBar.className = "sub-seg-bar";
+    const groups: { id: PresetGroupTab; label: string }[] = [
+      { id: "cat", label: `毛绒猫 (${FLUFFY_CAT_PRESETS.length})` },
+      { id: "mofli", label: `Mofli全套 (${MOFLI_OFFICIAL_PRESETS.length})` },
+      { id: "saved", label: "我的预设" },
+    ];
+    for (const g of groups) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sub-seg-btn";
+      btn.dataset.presetGroup = g.id;
+      btn.textContent = g.label;
+      btn.addEventListener("click", () => this.setPresetGroup(g.id));
+      this.presetGroupBtns.set(g.id, btn);
+      groupBar.append(btn);
+    }
+    groupRow.append(groupBar);
+    presetsView.append(groupRow);
+
+    this.presetGridHost = document.createElement("div");
+    this.presetGridHost.className = "preset-grid-host";
+    presetsView.append(this.presetGridHost);
+
+    // --- Sub-view 2: Shape, Eyes, Color & 8 Materials ---
+    const styleView = document.createElement("div");
+    styleView.className = "sub-panel";
+
+    // Card A: Base Skin + Eyes + 12 Contours (clean 4x3 grid!)
+    const formCard = document.createElement("div");
+    formCard.className = "group-card padded";
+
+    const skinHead = this.cardHead("基础形态");
+    const eyeToggle = document.createElement("div");
+    eyeToggle.className = "inline-pill-toggle";
+    for (const opt of EYE_STYLE_OPTIONS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "inline-pill-btn";
+      btn.dataset.eyeStyle = opt.id;
+      btn.textContent = opt.label;
+      btn.addEventListener("click", () => {
+        this.emit({
+          ...this.settings,
+          presetId: "custom",
+          customConfig: null,
+          eyeStyle: opt.id,
+        });
+      });
+      eyeToggle.append(btn);
+    }
+    skinHead.append(eyeToggle);
+    formCard.append(skinHead);
+
+    const skinBar = document.createElement("div");
+    skinBar.className = "skin-bar";
+    for (const skin of BASE_SKIN_OPTIONS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mat-pill";
+      btn.dataset.skinId = skin.id;
+      btn.textContent = skin.label;
+      btn.addEventListener("click", () => {
+        this.emit({
+          ...this.settings,
+          presetId: "custom",
+          customConfig: null,
+          skinId: skin.id,
+          shape: null,
+          eyeStyle: skin.defaultEyes,
+        });
+      });
+      skinBar.append(btn);
+    }
+    formCard.append(skinBar);
+
+    const shapeLabel = document.createElement("div");
+    shapeLabel.className = "card-sublabel";
+    shapeLabel.textContent = "身体轮廓";
+    formCard.append(shapeLabel);
+
+    const shapeGrid = document.createElement("div");
+    shapeGrid.className = "shape-grid";
+    for (const s of SHAPE_OPTIONS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "shape-chip";
+      btn.dataset.shapeVal = s.index === null ? "default" : String(s.index);
+      btn.textContent = s.label;
+      btn.addEventListener("click", () => {
+        this.emit({
+          ...this.settings,
+          presetId: "custom",
+          customConfig: null,
+          shape: s.index,
+        });
+      });
+      shapeGrid.append(btn);
+    }
+    formCard.append(shapeGrid);
+    styleView.append(formCard);
+
+    // Card B: 13 Body Colors + Custom Picker
+    const colorCard = document.createElement("div");
+    colorCard.className = "group-card padded";
+    const colorHead = this.cardHead("身体配色");
     const customColorBtn = document.createElement("button");
     customColorBtn.type = "button";
     customColorBtn.className = "mini-link-btn";
-    customColorBtn.textContent = "自选毛色";
+    customColorBtn.textContent = "自选颜色";
     customColorBtn.addEventListener("click", () => {
       this.colorInput.value = this.settings.bodyColor;
       this.colorInput.click();
     });
-    presetHeader.append(customColorBtn);
-    panel.append(presetHeader);
+    colorHead.append(customColorBtn);
+    colorCard.append(colorHead);
 
-    const presetGrid = document.createElement("div");
-    presetGrid.className = "preset-grid";
-    for (const preset of FLUFFY_CAT_PRESETS) {
+    const swatchRow = document.createElement("div");
+    swatchRow.className = "color-swatch-row";
+    for (const sw of BODY_COLOR_SWATCHES) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "preset-card";
-      btn.dataset.presetId = preset.id;
-
-      const dot = document.createElement("span");
-      dot.className = "fur-swatch";
-      dot.style.background = `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${preset.bodyColor} 72%, white), ${preset.bodyColor})`;
-      const name = document.createElement("span");
-      name.className = "preset-name";
-      name.textContent = preset.name;
-      btn.append(dot, name);
-
+      btn.className = "color-dot";
+      btn.dataset.swatchHex = sw.hex.toLowerCase();
+      btn.title = `${sw.label} (${sw.hex.toUpperCase()})`;
+      btn.setAttribute("aria-label", sw.label);
+      btn.style.background = `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${sw.hex} 76%, white), ${sw.hex})`;
       btn.addEventListener("click", () => {
         this.emit({
           ...this.settings,
+          presetId: "custom",
           customConfig: null,
-          presetId: preset.id,
-          bodyColor: preset.bodyColor,
-          material: preset.material,
-          attachments: [...preset.attachments],
+          bodyColor: sw.hex,
         });
       });
-      presetGrid.append(btn);
+      swatchRow.append(btn);
     }
-    panel.append(presetGrid);
+    colorCard.append(swatchRow);
+    styleView.append(colorCard);
 
-    // Material segmented strip
-    panel.append(this.sectionHead("表面质感"));
+    // Card C: All 8 Surface Materials
+    const matCard = document.createElement("div");
+    matCard.className = "group-card padded";
+    matCard.append(this.cardHead("表面材质"));
     const matBar = document.createElement("div");
     matBar.className = "material-bar";
     for (const mat of MATERIAL_OPTIONS) {
@@ -424,24 +791,263 @@ export class DeskControlsUI {
       btn.addEventListener("click", () => {
         this.emit({
           ...this.settings,
+          presetId: "custom",
           customConfig: null,
           material: mat.id as BodyMaterial,
         });
       });
       matBar.append(btn);
     }
-    panel.append(matBar);
+    matCard.append(matBar);
+    styleView.append(matCard);
 
-    // Grove accessories
-    panel.append(this.sectionHead("饰品搭配"));
-    const accGrid = document.createElement("div");
-    accGrid.className = "acc-grid";
-    for (const acc of QUICK_ACCESSORIES) {
+    // --- Sub-view 3: All 46 Accessories ---
+    const accView = document.createElement("div");
+    accView.className = "sub-panel";
+
+    const accTop = document.createElement("div");
+    accTop.className = "acc-toolbar";
+
+    const accCatBar = document.createElement("div");
+    accCatBar.className = "acc-cat-bar";
+    for (const cat of ACCESSORY_CATEGORIES) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "acc-chip";
+      btn.className = "acc-cat-pill";
+      btn.textContent = cat.label;
+      btn.addEventListener("click", () => this.setAccCategory(cat.id));
+      this.accCatBtns.set(cat.id, btn);
+      accCatBar.append(btn);
+    }
+
+    const accRight = document.createElement("div");
+    accRight.className = "head-right-group";
+    this.accCountBadge = document.createElement("span");
+    this.accCountBadge.className = "acc-count-badge";
+    this.clearAccBtn = document.createElement("button");
+    this.clearAccBtn.type = "button";
+    this.clearAccBtn.className = "mini-link-btn";
+    this.clearAccBtn.textContent = "清空";
+    this.clearAccBtn.addEventListener("click", () => {
+      this.emit({
+        ...this.settings,
+        presetId: "custom",
+        customConfig: null,
+        attachments: [],
+        attachmentParams: {},
+      });
+    });
+    accRight.append(this.accCountBadge, this.clearAccBtn);
+
+    accTop.append(accCatBar, accRight);
+    accView.append(accTop);
+
+    this.accGridHost = document.createElement("div");
+    this.accGridHost.className = "acc-grid";
+    accView.append(this.accGridHost);
+
+    this.subTabPanels.set("presets", presetsView);
+    this.subTabPanels.set("style", styleView);
+    this.subTabPanels.set("accessories", accView);
+
+    panel.append(presetsView, styleView, accView);
+
+    this.setSubTab(this.activeSubTab);
+    this.setPresetGroup(this.activePresetGroup);
+    this.setAccCategory(this.activeAccCategory);
+
+    return panel;
+  }
+
+  private applyBuiltinPreset(preset: CharacterPreset) {
+    this.emit({
+      ...this.settings,
+      customConfig: null,
+      presetId: preset.id,
+      skinId: preset.skinId,
+      shape: preset.shape,
+      eyeStyle: preset.eyeStyle,
+      bodyColor: preset.bodyColor,
+      material: preset.material,
+      attachments: [...preset.attachments],
+      attachmentParams: preset.attachmentParams
+        ? structuredClone(preset.attachmentParams)
+        : {},
+    });
+  }
+
+  private renderPresetGrid() {
+    if (!this.presetGridHost) return;
+    this.presetGridHost.innerHTML = "";
+
+    const savedTabBtn = this.presetGroupBtns.get("saved");
+    if (savedTabBtn) {
+      const count = this.settings.savedPresets.length;
+      savedTabBtn.textContent = count > 0 ? `我的预设 (${count})` : "我的预设";
+    }
+
+    for (const [id, btn] of this.presetGroupBtns) {
+      btn.classList.toggle("active", id === this.activePresetGroup);
+    }
+
+    if (this.activePresetGroup === "saved") {
+      if (this.settings.savedPresets.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "saved-empty-card";
+        const icon = makeIcon("sparkles");
+        const msg = document.createElement("div");
+        msg.className = "saved-empty-text";
+        msg.textContent = "还没有保存的预设";
+        const sub = document.createElement("div");
+        sub.className = "saved-empty-sub";
+        sub.textContent = "搭配好形态、颜色与饰品后，点击左侧「保存当前预设」即可一键切换";
+        const cta = document.createElement("button");
+        cta.type = "button";
+        cta.className = "action-btn primary compact";
+        cta.textContent = "+ 存下当前搭配";
+        cta.addEventListener("click", () => this.setSaveBarOpen(true));
+        empty.append(icon, msg, sub, cta);
+        this.presetGridHost.append(empty);
+        return;
+      }
+
+      const grid = document.createElement("div");
+      grid.className = "preset-grid saved-grid";
+      for (const saved of this.settings.savedPresets) {
+        const card = document.createElement("div");
+        card.className = "preset-card saved-card";
+        card.classList.toggle("active", saved.id === this.settings.presetId);
+        card.setAttribute("role", "button");
+        card.tabIndex = 0;
+
+        const thumb = document.createElement("div");
+        thumb.className = "preset-thumb";
+        thumb.innerHTML = getPresetThumbnailSvg(saved);
+
+        const meta = document.createElement("div");
+        meta.className = "saved-card-meta";
+        const name = document.createElement("span");
+        name.className = "preset-name";
+        name.textContent = saved.name;
+        const sub = document.createElement("span");
+        sub.className = "preset-sub";
+        const skinLabel =
+          BASE_SKIN_OPTIONS.find((s) => s.id === saved.skinId)?.label ?? "棉团";
+        const matLabel =
+          MATERIAL_OPTIONS.find((m) => m.id === saved.material)?.label ?? "毛绒";
+        sub.textContent = saved.customConfig
+          ? "Studio JSON"
+          : `${skinLabel} · ${matLabel} · ${saved.attachments.length}饰品`;
+        meta.append(name, sub);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "preset-del-btn";
+        delBtn.setAttribute("aria-label", `删除预设 ${saved.name}`);
+        delBtn.title = "删除预设";
+        delBtn.append(makeIcon("close"));
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.emit(deleteSavedPreset(this.settings, saved.id));
+          this.showToast(`已删除预设「${saved.name}」`);
+        });
+
+        card.append(thumb, meta, delBtn);
+        const activate = () => {
+          this.emit(applySavedPreset(this.settings, saved));
+        };
+        card.addEventListener("click", activate);
+        card.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            activate();
+          }
+        });
+        grid.append(card);
+      }
+      this.presetGridHost.append(grid);
+      return;
+    }
+
+    const list =
+      this.activePresetGroup === "cat"
+        ? FLUFFY_CAT_PRESETS
+        : MOFLI_OFFICIAL_PRESETS;
+    const grid = document.createElement("div");
+    grid.className = "preset-grid";
+
+    for (const preset of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "preset-card visual-preset-card";
+      btn.dataset.presetId = preset.id;
+      btn.classList.toggle(
+        "active",
+        !this.settings.customConfig && preset.id === this.settings.presetId,
+      );
+
+      const thumb = document.createElement("div");
+      thumb.className = "preset-thumb";
+      thumb.innerHTML = getPresetThumbnailSvg(preset);
+
+      const info = document.createElement("div");
+      info.className = "preset-info";
+      const name = document.createElement("span");
+      name.className = "preset-name";
+      name.textContent = preset.name;
+
+      const matTag = document.createElement("span");
+      matTag.className = "preset-mat-tag";
+      const dot = document.createElement("span");
+      dot.className = "mini-color-dot";
+      dot.style.background = preset.bodyColor;
+      const matLabel =
+        MATERIAL_OPTIONS.find((m) => m.id === preset.material)?.label ??
+        preset.subtitle;
+      matTag.append(dot, document.createTextNode(matLabel));
+
+      info.append(name, matTag);
+      btn.append(thumb, info);
+
+      btn.addEventListener("click", () => this.applyBuiltinPreset(preset));
+      grid.append(btn);
+    }
+    this.presetGridHost.append(grid);
+  }
+
+  private renderAccessoryGrid() {
+    if (!this.accGridHost) return;
+    this.accGridHost.innerHTML = "";
+
+    const items =
+      this.activeAccCategory === "all"
+        ? ALL_ACCESSORIES
+        : ALL_ACCESSORIES.filter((a) => a.category === this.activeAccCategory);
+
+    for (const acc of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "acc-card";
       btn.dataset.accId = acc.id;
-      btn.textContent = acc.label;
+      const active =
+        !this.settings.customConfig &&
+        this.settings.attachments.includes(acc.id);
+      btn.classList.toggle("active", active);
+      btn.title = acc.label;
+
+      const preview = document.createElement("div");
+      preview.className = "acc-card-preview";
+      preview.innerHTML = getAccessoryThumbnailSvg(acc.id);
+
+      const label = document.createElement("span");
+      label.className = "acc-card-label";
+      label.textContent = acc.label;
+
+      const check = document.createElement("span");
+      check.className = "acc-card-check";
+      check.append(makeIcon("check"));
+
+      btn.append(preview, label, check);
       btn.addEventListener("click", () => {
         const exists = this.settings.attachments.includes(acc.id);
         const nextList = exists
@@ -449,54 +1055,22 @@ export class DeskControlsUI {
           : resolveExclusiveAttachments([...this.settings.attachments, acc.id]);
         this.emit({
           ...this.settings,
+          presetId: "custom",
           customConfig: null,
           attachments: nextList,
         });
       });
-      accGrid.append(btn);
+      this.accGridHost.append(btn);
     }
-    panel.append(accGrid);
-
-    // Bottom quick actions: Import Studio JSON + Pet Head + Reset custom
-    const footerRow = document.createElement("div");
-    footerRow.className = "footer-actions";
-
-    const importBtn = document.createElement("button");
-    importBtn.type = "button";
-    importBtn.className = "action-btn primary";
-    importBtn.append(makeIcon("upload"), document.createTextNode("导入 Studio JSON"));
-    importBtn.addEventListener("click", () => this.fileInput.click());
-
-    const petBtn = document.createElement("button");
-    petBtn.type = "button";
-    petBtn.className = "action-btn subtle";
-    petBtn.append(makeIcon("heart"), document.createTextNode("摸摸头"));
-    petBtn.addEventListener("click", () => this.callbacks.onPetDemo());
-
-    const clearBtn = document.createElement("button");
-    clearBtn.type = "button";
-    clearBtn.className = "action-btn subtle";
-    clearBtn.dataset.clearCustom = "true";
-    clearBtn.textContent = "恢复默认猫";
-    clearBtn.addEventListener("click", () => {
-      this.callbacks.onClearCustom();
-      this.showToast("已恢复毛绒猫");
-    });
-
-    footerRow.append(importBtn, petBtn, clearBtn);
-    panel.append(footerRow);
-
-    return panel;
   }
 
   private buildDeskTab(): HTMLDivElement {
     const panel = document.createElement("div");
     panel.className = "tab-panel";
 
-    // Put floating keycap scale right at top so it's immediately accessible alongside switches
-    panel.append(this.sectionHead("漂浮键帽尺寸"));
     const sliderCard = document.createElement("div");
     sliderCard.className = "group-card padded";
+    sliderCard.append(this.cardHead("漂浮键帽尺寸"));
     sliderCard.append(
       this.makeRangeRow(
         "缩放比例",
@@ -528,10 +1102,8 @@ export class DeskControlsUI {
     sliderCard.append(quickRow);
     panel.append(sliderCard);
 
-    panel.append(this.sectionHead("桌搭组件"));
     const card = document.createElement("div");
     card.className = "group-card";
-
     const switches: {
       key:
         | "showKeyboard"
@@ -574,7 +1146,6 @@ export class DeskControlsUI {
         desc: "承托键鼠的极简桌沿",
       },
     ];
-
     for (const sw of switches) {
       card.append(this.makeSwitchRow(sw.icon, sw.title, sw.desc, sw.key));
     }
@@ -587,13 +1158,24 @@ export class DeskControlsUI {
     const panel = document.createElement("div");
     panel.className = "tab-panel";
 
-    // Size & Behavior card
-    panel.append(this.sectionHead("尺寸与视线"));
+    // Card 1: Pet size + quick reset corner
     const sizeCard = document.createElement("div");
     sizeCard.className = "group-card padded";
+    const sizeHead = this.cardHead("桌宠窗口与尺寸");
+    const resetPosBtn = document.createElement("button");
+    resetPosBtn.type = "button";
+    resetPosBtn.className = "mini-link-btn inline-icon-link";
+    resetPosBtn.append(makeIcon("reset"), document.createTextNode("重置到右下角"));
+    resetPosBtn.addEventListener("click", () => {
+      this.callbacks.onResetPosition();
+      this.showToast("已将桌宠重置到屏幕右下角");
+    });
+    sizeHead.append(resetPosBtn);
+    sizeCard.append(sizeHead);
+
     sizeCard.append(
       this.makeRangeRow(
-        "桌宠尺寸",
+        "桌面宠物缩放",
         "scale",
         0.65,
         1.8,
@@ -622,8 +1204,10 @@ export class DeskControlsUI {
     sizeCard.append(scalePresets);
     panel.append(sizeCard);
 
+    // Card 2: Autostart + Gaze + Auto Sleep
     const gazeCard = document.createElement("div");
     gazeCard.className = "group-card";
+    gazeCard.append(this.buildAutostartRow());
     gazeCard.append(
       this.makeSwitchRow(
         "eye",
@@ -647,14 +1231,12 @@ export class DeskControlsUI {
     gazeCard.append(sleepWrap);
     panel.append(gazeCard);
 
-    // Permission & Privacy status
-    panel.append(this.sectionHead("全局监听与隐私"));
+    // Card 3: Permission & Privacy
     this.permBox = document.createElement("div");
     this.permBox.className = "perm-card";
     panel.append(this.permBox);
 
-    // Version & Auto-updater card
-    panel.append(this.sectionHead("版本与更新"));
+    // Card 4: Version & Updater
     this.updateBox = document.createElement("div");
     this.updateBox.className = "update-card";
     panel.append(this.updateBox);
@@ -662,10 +1244,63 @@ export class DeskControlsUI {
     return panel;
   }
 
-  private sectionHead(text: string): HTMLDivElement {
+  private buildAutostartRow(): HTMLLabelElement {
+    const row = document.createElement("label");
+    row.className = "switch-row";
+
+    const left = document.createElement("div");
+    left.className = "switch-meta";
+    const iconBox = document.createElement("span");
+    iconBox.className = "switch-icon-box";
+    iconBox.append(makeIcon("power"));
+
+    const texts = document.createElement("div");
+    texts.className = "switch-texts";
+    const t = document.createElement("span");
+    t.className = "switch-title";
+    t.textContent = "开机自动启动";
+    const d = document.createElement("span");
+    d.className = "switch-desc";
+    d.textContent = "登录系统时自动唤醒桌面宠物";
+    texts.append(t, d);
+    left.append(iconBox, texts);
+
+    const toggleWrap = document.createElement("span");
+    toggleWrap.className = "ios-switch";
+    this.autostartInput = document.createElement("input");
+    this.autostartInput.type = "checkbox";
+    this.autostartInput.dataset.autostartSwitch = "true";
+    this.autostartInput.checked = this.autostartEnabled;
+    this.autostartInput.addEventListener("change", async () => {
+      const desired = this.autostartInput.checked;
+      this.autostartInput.disabled = true;
+      try {
+        const actual = await this.callbacks.onToggleAutostart(desired);
+        this.autostartEnabled = actual;
+        this.autostartInput.checked = actual;
+        this.showToast(actual ? "已开启开机自启动" : "已关闭开机自启动");
+      } catch (err) {
+        this.autostartInput.checked = this.autostartEnabled;
+        this.showToast(
+          `自启动设置失败：${err instanceof Error ? err.message : "请安装后重试"}`,
+        );
+      } finally {
+        this.autostartInput.disabled = false;
+      }
+    });
+    const track = document.createElement("span");
+    track.className = "ios-track";
+    toggleWrap.append(this.autostartInput, track);
+
+    row.append(left, toggleWrap);
+    return row;
+  }
+
+  private cardHead(text: string): HTMLDivElement {
     const row = document.createElement("div");
-    row.className = "section-head";
+    row.className = "card-head";
     const span = document.createElement("span");
+    span.className = "card-head-title";
     span.textContent = text;
     row.append(span);
     return row;
@@ -762,10 +1397,10 @@ export class DeskControlsUI {
     value: number,
     text: string,
   ) {
-    const input = this.drawer.querySelector<HTMLInputElement>(
+    const input = this.card.querySelector<HTMLInputElement>(
       `[data-range-key="${key}"]`,
     );
-    const val = this.drawer.querySelector<HTMLSpanElement>(
+    const val = this.card.querySelector<HTMLSpanElement>(
       `[data-range-val="${key}"]`,
     );
     if (input) {
@@ -778,8 +1413,26 @@ export class DeskControlsUI {
     if (val) val.textContent = text;
   }
 
-  private syncDrawerState() {
-    this.drawer
+  private syncState() {
+    this.renderPresetGrid();
+
+    if (this.outfitSummary) {
+      if (this.settings.customConfig) {
+        const name = this.settings.customConfig.skin?.name || "Studio 形象";
+        this.outfitSummary.textContent = `自定义 · ${name}`;
+      } else {
+        const skinLabel =
+          BASE_SKIN_OPTIONS.find((s) => s.id === this.settings.skinId)?.label ??
+          "棉团";
+        const matLabel =
+          MATERIAL_OPTIONS.find((m) => m.id === this.settings.material)
+            ?.label ?? "毛茸茸";
+        const accN = this.settings.attachments.length;
+        this.outfitSummary.textContent = `${skinLabel} · ${matLabel} · ${accN}件饰品`;
+      }
+    }
+
+    this.card
       .querySelectorAll<HTMLInputElement>("[data-switch-key]")
       .forEach((input) => {
         const key = input.dataset.switchKey as
@@ -792,17 +1445,49 @@ export class DeskControlsUI {
         input.checked = Boolean(this.settings[key]);
       });
 
-    this.drawer
-      .querySelectorAll<HTMLButtonElement>("[data-preset-id]")
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-skin-id]")
       .forEach((btn) => {
         btn.classList.toggle(
           "active",
           !this.settings.customConfig &&
-            btn.dataset.presetId === this.settings.presetId,
+            btn.dataset.skinId === this.settings.skinId,
         );
       });
 
-    this.drawer
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-eye-style]")
+      .forEach((btn) => {
+        btn.classList.toggle(
+          "active",
+          !this.settings.customConfig &&
+            btn.dataset.eyeStyle === this.settings.eyeStyle,
+        );
+      });
+
+    const activeShapeVal =
+      this.settings.shape === null ? "default" : String(this.settings.shape);
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-shape-val]")
+      .forEach((btn) => {
+        btn.classList.toggle(
+          "active",
+          !this.settings.customConfig &&
+            btn.dataset.shapeVal === activeShapeVal,
+        );
+      });
+
+    const activeColor = this.settings.bodyColor.toLowerCase();
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-swatch-hex]")
+      .forEach((btn) => {
+        btn.classList.toggle(
+          "active",
+          !this.settings.customConfig && btn.dataset.swatchHex === activeColor,
+        );
+      });
+
+    this.card
       .querySelectorAll<HTMLButtonElement>("[data-material]")
       .forEach((btn) => {
         btn.classList.toggle(
@@ -812,7 +1497,7 @@ export class DeskControlsUI {
         );
       });
 
-    this.drawer
+    this.card
       .querySelectorAll<HTMLButtonElement>("[data-acc-id]")
       .forEach((btn) => {
         const id = btn.dataset.accId!;
@@ -822,7 +1507,22 @@ export class DeskControlsUI {
         );
       });
 
-    this.drawer
+    const accCount = this.settings.customConfig
+      ? 0
+      : this.settings.attachments.length;
+    if (this.accTabBadge) {
+      this.accTabBadge.textContent = String(accCount);
+      this.accTabBadge.hidden = accCount === 0;
+    }
+    if (this.accCountBadge) {
+      this.accCountBadge.textContent =
+        accCount > 0 ? `已戴 ${accCount}` : "未佩戴";
+    }
+    if (this.clearAccBtn) {
+      this.clearAccBtn.hidden = accCount === 0;
+    }
+
+    this.card
       .querySelectorAll<HTMLButtonElement>("[data-quick-key-scale]")
       .forEach((btn) => {
         btn.classList.toggle(
@@ -833,7 +1533,7 @@ export class DeskControlsUI {
         );
       });
 
-    this.drawer
+    this.card
       .querySelectorAll<HTMLButtonElement>("[data-quick-pet-scale]")
       .forEach((btn) => {
         btn.classList.toggle(
@@ -863,19 +1563,11 @@ export class DeskControlsUI {
         : `${this.settings.idleSleepSeconds} 秒后`,
     );
 
-    const clearBtn = this.drawer.querySelector<HTMLButtonElement>(
+    const clearBtn = this.card.querySelector<HTMLButtonElement>(
       "[data-clear-custom]",
     );
     if (clearBtn) {
       clearBtn.hidden = !this.settings.customConfig;
-    }
-
-    if (this.lockBtn) {
-      this.setPillContent(
-        this.lockBtn,
-        this.settings.clickThrough ? "lock" : "unlock",
-        this.settings.clickThrough ? "已穿透" : "穿透",
-      );
     }
   }
 
@@ -886,23 +1578,38 @@ export class DeskControlsUI {
 
     const top = document.createElement("div");
     top.className = "perm-top";
+    const topLeft = document.createElement("div");
+    topLeft.className = "perm-top-left";
     const dot = document.createElement("span");
     dot.className = `perm-dot ${p?.granted ? "ok" : "warn"}`;
     const label = document.createElement("span");
     label.className = "perm-title";
     label.textContent = !p
-      ? "正在检测权限..."
+      ? "正在检测全局键鼠权限..."
       : p.granted
         ? p.secureInputActive
-          ? "安全输入保护中（已静默）"
+          ? "隐私捂眼保护中（已暂停监听）"
           : "全局键鼠响应正常"
         : "等待 macOS 输入监控授权";
-    top.append(dot, label);
+    topLeft.append(dot, label);
+
+    const demoPrivacyBtn = document.createElement("button");
+    demoPrivacyBtn.type = "button";
+    demoPrivacyBtn.className = "mini-link-btn";
+    demoPrivacyBtn.dataset.demoPrivacy = "true";
+    demoPrivacyBtn.textContent = "演示捂眼";
+    demoPrivacyBtn.addEventListener("click", () => {
+      this.callbacks.onDemoPrivacy();
+      this.showToast("已触发 3 秒密码防窥捂眼演示");
+    });
+
+    top.append(topLeft, demoPrivacyBtn);
 
     const note = document.createElement("div");
     note.className = "perm-note";
     note.textContent =
-      p?.note ?? "仅映射按键物理区位与鼠标坐标，绝不记录输入文本或密码。";
+      p?.note ??
+      "仅映射按键物理区位与鼠标坐标，绝不记录输入文本；遇到密码或敏感输入框时猫猫会自动捂住眼睛并停止监听。";
 
     this.permBox.append(top, note);
 
@@ -911,14 +1618,14 @@ export class DeskControlsUI {
       actions.className = "footer-actions";
       const reqBtn = document.createElement("button");
       reqBtn.type = "button";
-      reqBtn.className = "action-btn primary";
+      reqBtn.className = "action-btn primary compact";
       reqBtn.textContent = "申请输入监控权限";
       reqBtn.addEventListener("click", () =>
         this.callbacks.onRequestPermission(),
       );
       const openBtn = document.createElement("button");
       openBtn.type = "button";
-      openBtn.className = "action-btn subtle";
+      openBtn.className = "action-btn subtle compact";
       openBtn.textContent = "打开系统设置";
       openBtn.addEventListener("click", () => this.callbacks.onOpenSettings());
       actions.append(reqBtn, openBtn);
@@ -955,7 +1662,7 @@ export class DeskControlsUI {
     else
       sub.textContent = this.appMeta.updaterConfigured
         ? "支持自动检测与签名更新"
-        : "本地开发版（配置签名公钥后开启自动更新）";
+        : "当前版本未启用在线签名更新";
 
     info.append(ver, sub);
     row.append(info);

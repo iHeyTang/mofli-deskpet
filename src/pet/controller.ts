@@ -13,14 +13,15 @@ import type { DeskSettings, GlobalInputEvent } from "../types.js";
 import {
   buildPetConfig,
   createDeskRegistry,
-  findPreset,
   parseStudioPetConfig,
+  pawPadColorForPreset,
 } from "./presets.js";
 
 const STATE_IDLE = bloubStates.find((s) => s.id === "idle")?.index ?? 0;
 const STATE_DOZE = bloubStates.find((s) => s.id === "doze-nod")?.index ?? 0;
 const STATE_WAKE = bloubStates.find((s) => s.id === "wake-shake")?.index ?? 0;
 const STATE_KEY_TAP = bloubStates.find((s) => s.id === "key-tap")?.index ?? 0;
+const STATE_SHY = bloubStates.find((s) => s.id === "shy-tuck")?.index ?? STATE_IDLE;
 
 /**
  * Safari / macOS WKWebView has a known bug where <canvas> inside SVG <foreignObject>
@@ -41,7 +42,7 @@ interface SurfaceMirrorLayer {
   ctx: CanvasRenderingContext2D | null;
 }
 
-type PetMode = "idle" | "typing-fast" | "celebrate" | "sleeping" | "waking";
+type PetMode = "idle" | "typing-fast" | "celebrate" | "sleeping" | "waking" | "privacy";
 
 export interface ControllerCallbacks {
   onSnapshot?: (snapshot: DeskSnapshot, mode: PetMode) => void;
@@ -67,12 +68,15 @@ export class DeskPetController {
   private petHostEl: HTMLElement;
   private raf = 0;
   private dead = false;
+  private paused = false;
   private time = 0;
   private lastMs = 0;
   private mode: PetMode = "idle";
   private modeUntil = 0;
   private lastHudNotify = 0;
   private mirrorLayers: SurfaceMirrorLayer[] = [];
+  private osPrivacyActive = false;
+  private demoPrivacyTimer: number | null = null;
 
   // Pointer dragging vs petting distinction
   private pointerId: number | null = null;
@@ -188,11 +192,14 @@ export class DeskPetController {
     // Sync paw fur color & material to the active pet skin
     const skin = this.engine.getSkin();
     const bodyColor = skin.colors.body ?? "#d97a43";
-    const preset = findPreset(this.settings.presetId);
     const mat =
       (skin.variants?.material as BodyMaterial | undefined) ??
       this.settings.material;
-    this.deskRenderer.setStyle(bodyColor, preset.pawPadColor, mat);
+    this.deskRenderer.setStyle(
+      bodyColor,
+      pawPadColorForPreset(this.settings.presetId),
+      mat,
+    );
   }
 
   applySettings(next: DeskSettings, forceRebuild = false) {
@@ -203,9 +210,14 @@ export class DeskPetController {
       forceRebuild ||
       !this.engine ||
       prev.presetId !== next.presetId ||
+      prev.skinId !== next.skinId ||
+      prev.shape !== next.shape ||
+      prev.eyeStyle !== next.eyeStyle ||
       prev.material !== next.material ||
       prev.bodyColor !== next.bodyColor ||
       prev.attachments.join(",") !== next.attachments.join(",") ||
+      JSON.stringify(prev.attachmentParams ?? {}) !==
+        JSON.stringify(next.attachmentParams ?? {}) ||
       prev.customConfig !== next.customConfig;
 
     if (needsEngineRebuild) {
@@ -234,6 +246,26 @@ export class DeskPetController {
 
   feedInput(event: GlobalInputEvent) {
     this.simulator.handle(event);
+  }
+
+  setPrivacyShield(active: boolean) {
+    this.osPrivacyActive = active;
+    if (this.demoPrivacyTimer !== null && active) {
+      window.clearTimeout(this.demoPrivacyTimer);
+      this.demoPrivacyTimer = null;
+    }
+    this.simulator.setPrivacyShield(active || this.demoPrivacyTimer !== null);
+  }
+
+  triggerPrivacyDemo(durationMs = 3400) {
+    if (this.demoPrivacyTimer !== null) {
+      window.clearTimeout(this.demoPrivacyTimer);
+    }
+    this.simulator.setPrivacyShield(true);
+    this.demoPrivacyTimer = window.setTimeout(() => {
+      this.demoPrivacyTimer = null;
+      this.simulator.setPrivacyShield(this.osPrivacyActive);
+    }, durationMs);
   }
 
   triggerSleepNow() {
@@ -269,6 +301,15 @@ export class DeskPetController {
   }
 
   private updatePetMode(snapshot: DeskSnapshot) {
+    if (snapshot.privacyShield) {
+      this.setMode("privacy", STATE_SHY, 13);
+      return;
+    }
+    if (this.mode === "privacy") {
+      this.setMode("idle", STATE_IDLE, -1);
+      return;
+    }
+
     const sleepThreshold = this.settings.idleSleepSeconds;
 
     if (this.mode === "sleeping") {
@@ -349,6 +390,7 @@ export class DeskPetController {
           );
           if (dist > 6) {
             this.dragTriggered = true;
+            this.pointerId = null;
             this.engine.handle({ type: "press", value: false }, this.time);
             this.callbacks.onStartDrag?.();
           }
@@ -393,7 +435,7 @@ export class DeskPetController {
   }
 
   private tick = (ms: number) => {
-    if (this.dead) return;
+    if (this.dead || this.paused) return;
     const dt = this.lastMs ? Math.min((ms - this.lastMs) / 1000, 0.05) : 0.016;
     this.lastMs = ms;
     this.time += dt;
@@ -401,8 +443,12 @@ export class DeskPetController {
     const snapshot = this.simulator.step(dt);
     this.updatePetMode(snapshot);
 
-    // Feed smoothed global gaze into Mofli's PetEngine (when awake and enabled)
-    if (this.settings.trackGaze && this.mode !== "sleeping") {
+    // Feed smoothed global gaze into Mofli's PetEngine (never peek during privacy shield or sleep!)
+    if (
+      this.settings.trackGaze &&
+      this.mode !== "sleeping" &&
+      this.mode !== "privacy"
+    ) {
       const k = clamp(this.settings.gazeStrength, 0, 1);
       this.engine.handle(
         {
@@ -448,6 +494,18 @@ export class DeskPetController {
 
     this.raf = requestAnimationFrame(this.tick);
   };
+
+  setPaused(paused: boolean) {
+    if (this.paused === paused || this.dead) return;
+    this.paused = paused;
+    if (paused) {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    } else {
+      this.lastMs = 0;
+      this.raf = requestAnimationFrame(this.tick);
+    }
+  }
 
   destroy() {
     this.dead = true;

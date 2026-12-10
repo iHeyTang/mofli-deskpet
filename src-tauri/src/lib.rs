@@ -5,18 +5,36 @@ use serde::Serialize;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 
 const BASE_WINDOW_W: f64 = 172.0;
 const BASE_WINDOW_H: f64 = 146.0;
-const DRAWER_WINDOW_W: f64 = 352.0;
-const DRAWER_WINDOW_H: f64 = 524.0;
+const SETTINGS_WINDOW_W: f64 = 860.0;
+const SETTINGS_WINDOW_H: f64 = 620.0;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppMeta {
     version: String,
     updater_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryPayload {
+    kpm: u32,
+    session_key_count: u32,
+    mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsShowPayload {
+    tab: Option<String>,
+    check_update: bool,
 }
 
 fn has_updater_pubkey(app: &AppHandle) -> bool {
@@ -55,6 +73,40 @@ fn open_input_settings() {
 }
 
 #[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        return app.autolaunch().is_enabled().map_err(|e| e.to_string());
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let manager = app.autolaunch();
+        if enabled {
+            manager.enable().map_err(|e| e.to_string())?;
+        } else {
+            manager.disable().map_err(|e| e.to_string())?;
+        }
+        return manager.is_enabled().map_err(|e| e.to_string());
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, enabled);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
 fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         win.set_ignore_cursor_events(enabled)
@@ -89,7 +141,7 @@ fn resize_anchored_bottom_right(
                 let mw = monitor.size().width as f64 / ms;
                 let mh = monitor.size().height as f64 / ms;
                 new_x = new_x.clamp(mx + 8.0, (mx + mw - target_w - 8.0).max(mx + 8.0));
-                new_y = new_y.clamp(my + 28.0, (my + mh - target_h - 8.0).max(my + 28.0));
+                new_y = new_y.clamp(my + 28.0, (my + mh - target_h - 8.0).max(my + 8.0));
             }
             let _ = win.set_position(LogicalPosition::new(new_x.round(), new_y.round()));
         }
@@ -103,17 +155,126 @@ fn set_window_scale(app: AppHandle, scale: f64) -> Result<(), String> {
     resize_anchored_bottom_right(&app, BASE_WINDOW_W * clamped, BASE_WINDOW_H * clamped)
 }
 
+fn ensure_and_show_settings(
+    app: &AppHandle,
+    tab: Option<String>,
+    check_update: bool,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = win.emit("settings-shown", SettingsShowPayload { tab, check_update });
+        return Ok(());
+    }
+
+    let mut url = String::from("index.html?window=settings");
+    if let Some(ref t) = tab {
+        url.push_str("&tab=");
+        url.push_str(t);
+    }
+    if check_update {
+        url.push_str("&checkUpdate=1");
+    }
+
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
+        .title("Mofli 桌宠工坊")
+        .inner_size(SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
+        .min_inner_size(760.0, 560.0)
+        .resizable(true)
+        .decorations(true)
+        .shadow(true)
+        .center()
+        .visible(true);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+
+    let win = builder.build().map_err(|e| e.to_string())?;
+    let win_clone = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win_clone.emit("settings-hidden", ());
+            let _ = win_clone.hide();
+        }
+    });
+
+    let _ = win.set_focus();
+    Ok(())
+}
+
+fn toggle_settings_window_inner(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.emit("settings-hidden", ());
+            let _ = win.hide();
+            return Ok(());
+        }
+    }
+    ensure_and_show_settings(app, None, false)
+}
+
 #[tauri::command]
-fn set_drawer_open(app: AppHandle, open: bool, scale: f64) -> Result<(), String> {
-    let clamped = scale.clamp(0.65, 1.8);
-    if open {
-        resize_anchored_bottom_right(
-            &app,
-            DRAWER_WINDOW_W.max(BASE_WINDOW_W * clamped),
-            DRAWER_WINDOW_H.max(BASE_WINDOW_H * clamped),
-        )
-    } else {
-        resize_anchored_bottom_right(&app, BASE_WINDOW_W * clamped, BASE_WINDOW_H * clamped)
+fn open_settings_window(
+    app: AppHandle,
+    tab: Option<String>,
+    check_update: Option<bool>,
+) -> Result<(), String> {
+    ensure_and_show_settings(&app, tab, check_update.unwrap_or(false))
+}
+
+#[tauri::command]
+fn close_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.emit("settings-hidden", ());
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_settings(app: AppHandle, payload: String, source: String) -> Result<(), String> {
+    if source != "main" {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.emit("deskpet-settings-sync", payload.clone());
+        }
+    }
+    if source != "settings" {
+        if let Some(settings) = app.get_webview_window("settings") {
+            let _ = settings.emit("deskpet-settings-sync", payload);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn send_pet_command(app: AppHandle, command: String) -> Result<(), String> {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.emit("deskpet-command", command);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn publish_telemetry(app: AppHandle, kpm: u32, session_key_count: u32, mode: String) {
+    if let Some(settings) = app.get_webview_window("settings") {
+        if settings.is_visible().unwrap_or(false) {
+            let _ = settings.emit(
+                "deskpet-telemetry",
+                TelemetryPayload {
+                    kpm,
+                    session_key_count,
+                    mode,
+                },
+            );
+        }
     }
 }
 
@@ -142,7 +303,7 @@ fn position_bottom_right(app: &AppHandle) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let toggle_settings =
-        MenuItem::with_id(app, "toggle-settings", "打开/关闭设置面板", true, None::<&str>)?;
+        MenuItem::with_id(app, "toggle-settings", "打开/关闭设置工坊", true, None::<&str>)?;
     let toggle_lock =
         MenuItem::with_id(app, "toggle-click-through", "切换鼠标穿透锁定", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -152,7 +313,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         MenuItem::with_id(app, "toggle-mouse", "显示/隐藏鼠标配件", true, None::<&str>)?;
     let toggle_sleep = MenuItem::with_id(app, "toggle-sleep", "打盹 / 唤醒", true, None::<&str>)?;
     let reset_pos =
-        MenuItem::with_id(app, "reset-position", "重置到右下角", true, None::<&str>)?;
+        MenuItem::with_id(app, "reset-position", "重置桌宠到右下角", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let check_update = MenuItem::with_id(app, "check-update", "检查更新...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 Mofli 桌宠", true, None::<&str>)?;
@@ -182,14 +343,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             match id {
                 "quit" => app.exit(0),
                 "reset-position" => position_bottom_right(app),
+                "toggle-settings" => {
+                    let _ = toggle_settings_window_inner(app);
+                }
+                "check-update" => {
+                    let _ = ensure_and_show_settings(app, Some("prefs".into()), true);
+                }
                 action => {
-                    if action == "check-update" {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.set_ignore_cursor_events(false);
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
                     let _ = app.emit("deskpet-tray", action);
                 }
             }
@@ -201,20 +361,26 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_ignore_cursor_events(false);
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                let _ = app.emit("deskpet-tray", "toggle-settings");
+                let _ = toggle_settings_window_inner(tray.app_handle());
             }
         });
 
-    if let Ok(tray_img) = Image::from_bytes(include_bytes!("../icons/tray.png")) {
-        builder = builder.icon(tray_img);
-    } else if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(tray_img) = Image::from_bytes(include_bytes!("../icons/tray.png")) {
+            builder = builder.icon_templated(tray_img);
+        } else if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(tray_img) = Image::from_bytes(include_bytes!("../icons/tray-win.png")) {
+            builder = builder.icon(tray_img);
+        } else if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
     }
 
     let _tray = builder.build(app)?;
@@ -223,16 +389,41 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                let _ = app.emit("deskpet-tray", "second-instance");
+            }))
+            .plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                None,
+            ));
+    }
+
+    builder
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             get_app_meta,
             get_input_permission,
             request_input_permission,
             open_input_settings,
+            get_autostart_enabled,
+            set_autostart_enabled,
             set_click_through,
             set_window_scale,
-            set_drawer_open,
+            open_settings_window,
+            close_settings_window,
+            sync_settings,
+            send_pet_command,
+            publish_telemetry,
             reset_window_position,
         ])
         .setup(|app| {

@@ -1,5 +1,6 @@
 import type {
   AppMetaInfo,
+  DeskSettings,
   GlobalInputEvent,
   InputPermissionStatus,
 } from "../types.js";
@@ -10,7 +11,26 @@ export type TrayAction =
   | "toggle-keyboard"
   | "toggle-mouse"
   | "toggle-sleep"
-  | "check-update";
+  | "check-update"
+  | "second-instance";
+
+export type PetRemoteCommand = "pet" | "toggle-sleep" | "demo-privacy";
+
+export interface PrivacyShieldEvent {
+  active: boolean;
+  reason: string;
+}
+
+export interface TelemetryEvent {
+  kpm: number;
+  sessionKeyCount: number;
+  mode: string;
+}
+
+export interface SettingsShowEvent {
+  tab?: string | null;
+  checkUpdate?: boolean;
+}
 
 export interface PendingUpdate {
   version: string;
@@ -22,14 +42,26 @@ export interface DesktopBridge {
   readonly isTauri: boolean;
   onInput(cb: (event: GlobalInputEvent) => void): () => void;
   onTrayAction(cb: (action: TrayAction) => void): () => void;
+  onSettingsSync(cb: (next: DeskSettings) => void): () => void;
+  onPetCommand(cb: (cmd: PetRemoteCommand) => void): () => void;
+  onTelemetry(cb: (t: TelemetryEvent) => void): () => void;
+  onPrivacyShield(cb: (ev: PrivacyShieldEvent) => void): () => void;
+  onSettingsShown(cb: (payload: SettingsShowEvent) => void): () => void;
+  onSettingsHidden(cb: () => void): () => void;
   getAppMeta(): Promise<AppMetaInfo>;
   checkForUpdate(): Promise<PendingUpdate | null>;
   getPermission(): Promise<InputPermissionStatus>;
   requestPermission(): Promise<InputPermissionStatus>;
   openInputSettings(): Promise<void>;
+  getAutostartEnabled(): Promise<boolean>;
+  setAutostartEnabled(enabled: boolean): Promise<boolean>;
   setClickThrough(enabled: boolean): Promise<void>;
   setWindowScale(scale: number): Promise<void>;
-  setDrawerOpen(open: boolean, scale: number): Promise<void>;
+  openSettingsWindow(tab?: string, checkUpdate?: boolean): Promise<void>;
+  closeSettingsWindow(): Promise<void>;
+  syncSettings(next: DeskSettings, source: "main" | "settings"): Promise<void>;
+  sendPetCommand(command: PetRemoteCommand): Promise<void>;
+  publishTelemetry(kpm: number, sessionKeyCount: number, mode: string): void;
   startDragging(): Promise<void>;
   resetPosition(): Promise<void>;
 }
@@ -42,11 +74,31 @@ function detectTauri(): boolean {
   );
 }
 
+function makeTauriListener<T>(
+  listenFn: typeof import("@tauri-apps/api/event").listen,
+  eventName: string,
+  cb: (payload: T) => void,
+): () => void {
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listenFn<T>(eventName, (event) => {
+    cb(event.payload);
+  }).then((fn) => {
+    if (disposed) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
 /**
  * Unified runtime bridge:
- * - Inside Tauri v2: receives global OS keyboard/mouse events from Rust + controls transparent window & tray.
- * - Inside a regular browser (npm run dev / preview): listens to window key/mouse events so the full pet
- *   can be interactively tested and visually verified without needing native hooks.
+ * - Inside Tauri v2: receives global OS keyboard/mouse events from Rust + coordinates the
+ *   transparent desktop pet window ("main") and standalone Settings Workshop window ("settings").
+ * - Inside a regular browser (npm run dev / preview): listens to window key/mouse events so the full
+ *   pet and Workshop modal can be interactively tested without native hooks.
  */
 export async function createDesktopBridge(): Promise<DesktopBridge> {
   const isTauri = detectTauri();
@@ -61,33 +113,54 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
     return {
       isTauri: true,
       onInput(cb) {
-        let unlisten: (() => void) | null = null;
-        let disposed = false;
-        void listen<GlobalInputEvent>("deskpet-input", (event) => {
-          cb(event.payload);
-        }).then((fn) => {
-          if (disposed) fn();
-          else unlisten = fn;
-        });
-        return () => {
-          disposed = true;
-          unlisten?.();
-        };
+        return makeTauriListener<GlobalInputEvent>(listen, "deskpet-input", cb);
       },
       onTrayAction(cb) {
-        let unlisten: (() => void) | null = null;
-        let disposed = false;
-        void listen<string>("deskpet-tray", (event) => {
-          const action = event.payload as TrayAction;
-          cb(action);
-        }).then((fn) => {
-          if (disposed) fn();
-          else unlisten = fn;
-        });
-        return () => {
-          disposed = true;
-          unlisten?.();
-        };
+        return makeTauriListener<string>(listen, "deskpet-tray", (raw) =>
+          cb(raw as TrayAction),
+        );
+      },
+      onSettingsSync(cb) {
+        return makeTauriListener<string>(
+          listen,
+          "deskpet-settings-sync",
+          (json) => {
+            try {
+              cb(JSON.parse(json) as DeskSettings);
+            } catch {
+              // Ignore malformed sync payload
+            }
+          },
+        );
+      },
+      onPetCommand(cb) {
+        return makeTauriListener<string>(listen, "deskpet-command", (raw) =>
+          cb(raw as PetRemoteCommand),
+        );
+      },
+      onTelemetry(cb) {
+        return makeTauriListener<TelemetryEvent>(
+          listen,
+          "deskpet-telemetry",
+          cb,
+        );
+      },
+      onPrivacyShield(cb) {
+        return makeTauriListener<PrivacyShieldEvent>(
+          listen,
+          "deskpet-privacy-shield",
+          cb,
+        );
+      },
+      onSettingsShown(cb) {
+        return makeTauriListener<SettingsShowEvent>(
+          listen,
+          "settings-shown",
+          cb,
+        );
+      },
+      onSettingsHidden(cb) {
+        return makeTauriListener<void>(listen, "settings-hidden", () => cb());
       },
       async getAppMeta() {
         return invoke<AppMetaInfo>("get_app_meta");
@@ -112,7 +185,9 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
               } else if (event.event === "Progress") {
                 downloaded += event.data.chunkLength;
                 if (total > 0) {
-                  onProgress?.(Math.min(100, Math.round((downloaded / total) * 100)));
+                  onProgress?.(
+                    Math.min(100, Math.round((downloaded / total) * 100)),
+                  );
                 }
               } else if (event.event === "Finished") {
                 onProgress?.(100);
@@ -131,14 +206,38 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       async openInputSettings() {
         await invoke("open_input_settings");
       },
+      async getAutostartEnabled() {
+        return invoke<boolean>("get_autostart_enabled");
+      },
+      async setAutostartEnabled(enabled) {
+        return invoke<boolean>("set_autostart_enabled", { enabled });
+      },
       async setClickThrough(enabled) {
         await invoke("set_click_through", { enabled });
       },
       async setWindowScale(scale) {
         await invoke("set_window_scale", { scale });
       },
-      async setDrawerOpen(open, scale) {
-        await invoke("set_drawer_open", { open, scale });
+      async openSettingsWindow(tab, checkUpdate = false) {
+        await invoke("open_settings_window", {
+          tab: tab ?? null,
+          checkUpdate,
+        });
+      },
+      async closeSettingsWindow() {
+        await invoke("close_settings_window");
+      },
+      async syncSettings(next, source) {
+        await invoke("sync_settings", {
+          payload: JSON.stringify(next),
+          source,
+        });
+      },
+      async sendPetCommand(command) {
+        await invoke("send_pet_command", { command });
+      },
+      publishTelemetry(kpm, sessionKeyCount, mode) {
+        void invoke("publish_telemetry", { kpm, sessionKeyCount, mode });
       },
       async startDragging() {
         await getCurrentWindow().startDragging();
@@ -159,6 +258,8 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
         cb({ kind: "key_down", code: e.code, os: "web" });
       };
       const onKeyUp = (e: KeyboardEvent) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") return;
         cb({ kind: "key_up", code: e.code, os: "web" });
       };
       const onPointerMove = (e: PointerEvent) => {
@@ -207,8 +308,41 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
     onTrayAction() {
       return () => {};
     },
+    onSettingsSync() {
+      return () => {};
+    },
+    onPetCommand() {
+      return () => {};
+    },
+    onTelemetry() {
+      return () => {};
+    },
+    onPrivacyShield(cb) {
+      let last = false;
+      const checkFocus = () => {
+        const el = document.activeElement as HTMLInputElement | null;
+        const isPassword = Boolean(
+          el?.tagName === "INPUT" && el.type.toLowerCase() === "password",
+        );
+        if (isPassword === last) return;
+        last = isPassword;
+        cb({ active: isPassword, reason: isPassword ? "password_field" : "normal" });
+      };
+      window.addEventListener("focusin", checkFocus);
+      window.addEventListener("focusout", checkFocus);
+      return () => {
+        window.removeEventListener("focusin", checkFocus);
+        window.removeEventListener("focusout", checkFocus);
+      };
+    },
+    onSettingsShown() {
+      return () => {};
+    },
+    onSettingsHidden() {
+      return () => {};
+    },
     async getAppMeta() {
-      return { version: "0.1.0", updaterConfigured: false };
+      return { version: "0.1.1", updaterConfigured: false };
     },
     async checkForUpdate() {
       return null;
@@ -232,9 +366,20 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       };
     },
     async openInputSettings() {},
+    async getAutostartEnabled() {
+      return localStorage.getItem("mofli.deskpet.autostart.preview") === "1";
+    },
+    async setAutostartEnabled(enabled) {
+      localStorage.setItem("mofli.deskpet.autostart.preview", enabled ? "1" : "0");
+      return enabled;
+    },
     async setClickThrough() {},
     async setWindowScale() {},
-    async setDrawerOpen() {},
+    async openSettingsWindow() {},
+    async closeSettingsWindow() {},
+    async syncSettings() {},
+    async sendPetCommand() {},
+    publishTelemetry() {},
     async startDragging() {},
     async resetPosition() {},
   };

@@ -72,6 +72,10 @@ export interface DeskSnapshot {
   /** Live counters for optional mini HUD in settings */
   sessionKeyCount: number;
   sessionClickCount: number;
+  /** True when OS reports sensitive/password input (paws cover eyes, keys ignored) */
+  privacyShield: boolean;
+  /** Smooth 0..1 animation blend for covering/uncovering eyes */
+  privacyBlend: number;
 }
 
 const clamp = (v: number, min: number, max: number) =>
@@ -149,12 +153,30 @@ export class DeskInputSimulator {
 
   private showKeyboard = true;
   private showMouse = true;
+  private privacyShield = false;
+  private privacyBlend = 0;
 
   configureAccessories(showKeyboard: boolean, showMouse: boolean) {
     this.showKeyboard = showKeyboard;
     this.showMouse = showMouse;
     if (!showMouse) this.rightPaw.onMouse = false;
     else if (!showKeyboard) this.rightPaw.onMouse = true;
+  }
+
+  /** Activate or release privacy shield (clears held keys & floating caps immediately). */
+  setPrivacyShield(active: boolean) {
+    if (this.privacyShield === active) return;
+    this.privacyShield = active;
+    if (active) {
+      this.heldKeys.clear();
+      this.floatingKeys.length = 0;
+      this.keyHoldUntil.fill(0);
+      this.lastActivityAt = this.now;
+    }
+  }
+
+  isPrivacyShieldActive(): boolean {
+    return this.privacyShield;
   }
 
   /** Force an idle state (e.g. "立即打盹" button) or wake immediately. */
@@ -194,6 +216,14 @@ export class DeskInputSimulator {
   }
 
   handle(event: GlobalInputEvent) {
+    // Hard-drop all keyboard events while sensitive/password input privacy shield is active
+    if (
+      this.privacyShield &&
+      (event.kind === "key_down" || event.kind === "key_up")
+    ) {
+      return;
+    }
+
     this.lastActivityAt = this.now;
 
     if (event.kind === "key_down") {
@@ -453,6 +483,17 @@ export class DeskInputSimulator {
       if (fk.age >= fk.duration) this.floatingKeys.splice(i, 1);
     }
 
+    // Smooth spring blend for privacy shield eye-covering pose
+    const wantPrivacy = this.privacyShield ? 1 : 0;
+    this.privacyBlend = expLerp(
+      this.privacyBlend,
+      wantPrivacy,
+      wantPrivacy ? 13 : 10,
+      safeDt,
+    );
+    if (this.privacyBlend < 0.003) this.privacyBlend = 0;
+    if (this.privacyBlend > 0.997) this.privacyBlend = 1;
+
     return {
       keyPress: this.keyPress,
       keyGlow: this.keyGlow,
@@ -476,6 +517,8 @@ export class DeskInputSimulator {
       floatingKeys: this.floatingKeys,
       sessionKeyCount: this.sessionKeyCount,
       sessionClickCount: this.sessionClickCount,
+      privacyShield: this.privacyShield,
+      privacyBlend: this.privacyBlend,
     };
   }
 }

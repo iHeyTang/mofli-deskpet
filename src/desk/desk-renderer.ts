@@ -85,6 +85,7 @@ export class DeskRenderer {
 
   private sparksGroup: SVGGElement;
   private floatingKeysGroup: SVGGElement;
+  private privacyBadgeGroup: SVGGElement;
   private furDisplacement: SVGFEDisplacementMapElement;
   private pawGradStopLight: SVGStopElement;
   private pawGradStopMid: SVGStopElement;
@@ -268,6 +269,7 @@ export class DeskRenderer {
 
     this.sparksGroup = el("g", { class: "desk-sparks-layer" });
     this.floatingKeysGroup = el("g", { class: "desk-floating-keys-layer" });
+    this.privacyBadgeGroup = this.buildPrivacyBadge();
 
     this.svg.append(
       this.deskGroup,
@@ -275,6 +277,7 @@ export class DeskRenderer {
       this.mousePadGroup,
       this.pawsGroup,
       this.floatingKeysGroup,
+      this.privacyBadgeGroup,
       this.sparksGroup,
     );
 
@@ -283,31 +286,92 @@ export class DeskRenderer {
   }
 
   private buildDeskEdge() {
-    // Sleek compact lap-desk shelf tucked directly under the cat's chin
-    const deskBase = el("path", {
-      d: "M 64 198 Q 190 189 316 198 L 320 262 Q 320 274 306 274 L 74 274 Q 60 274 60 262 Z",
-      fill: "#f7f4ed",
-      "fill-opacity": "0.90",
-      stroke: "#d5cec0",
-      "stroke-width": "1.5",
+    // Clean, level soft-rounded lap-desk tray with subtle 2.5D front bevel (zero sharp top corners)
+    const deskBevel = el("rect", {
+      x: 62,
+      y: 197,
+      width: 256,
+      height: 77,
+      rx: 16,
+      ry: 16,
+      fill: "#dfd8c9",
+      "fill-opacity": "0.92",
+      stroke: "#cbc3b3",
+      "stroke-width": "1.25",
     });
-    const deskLip = el("path", {
-      d: "M 66 198 Q 190 189.5 314 198",
-      fill: "none",
+    const deskBase = el("rect", {
+      x: 62,
+      y: 194,
+      width: 256,
+      height: 76,
+      rx: 16,
+      ry: 16,
+      fill: "#f8f5ee",
+      "fill-opacity": "0.94",
+      stroke: "#d5cec0",
+      "stroke-width": "1.35",
+    });
+    const deskLip = el("line", {
+      x1: 78,
+      y1: 195.4,
+      x2: 302,
+      y2: 195.4,
       stroke: "#ffffff",
-      "stroke-opacity": "0.92",
-      "stroke-width": "2",
+      "stroke-opacity": "0.95",
+      "stroke-width": "1.8",
       "stroke-linecap": "round",
     });
     const catChinShadow = el("ellipse", {
       cx: 190,
-      cy: 197,
-      rx: 60,
-      ry: 5.5,
+      cy: 198,
+      rx: 58,
+      ry: 4.5,
       fill: "#26201a",
-      "fill-opacity": "0.09",
+      "fill-opacity": "0.08",
     });
-    this.deskGroup.append(deskBase, catChinShadow, deskLip);
+    this.deskGroup.append(deskBevel, deskBase, catChinShadow, deskLip);
+  }
+
+  private buildPrivacyBadge(): SVGGElement {
+    // Crisp, tiny fern-green privacy lock badge floating gently by the cat's ear while covering eyes
+    const g = el("g", {
+      class: "desk-privacy-badge",
+      opacity: "0",
+      transform: "translate(254 96) scale(0.6)",
+    });
+    g.append(
+      el("circle", {
+        cx: 0,
+        cy: 0,
+        r: 14.5,
+        fill: "#fffdf8",
+        stroke: "#37664c",
+        "stroke-width": "2.2",
+        filter: "url(#mofli-desk-shadow)",
+      }),
+      el("path", {
+        d: "M -4.2 -1.2 V -4.4 A 4.2 4.2 0 0 1 4.2 -4.4 V -1.2",
+        fill: "none",
+        stroke: "#37664c",
+        "stroke-width": "2.1",
+        "stroke-linecap": "round",
+      }),
+      el("rect", {
+        x: -6.2,
+        y: -1.4,
+        width: 12.4,
+        height: 9.2,
+        rx: 2.8,
+        fill: "#37664c",
+      }),
+      el("circle", {
+        cx: 0,
+        cy: 3.1,
+        r: 1.45,
+        fill: "#fffdf8",
+      }),
+    );
+    return g;
   }
 
   private buildKeyboard() {
@@ -727,6 +791,7 @@ export class DeskRenderer {
     targetY: number,
     time: number,
     sleeping: boolean,
+    privacyBlend: number,
   ) {
     const isLeft = side === "left";
     const breath = sleeping
@@ -737,14 +802,29 @@ export class DeskRenderer {
       ? 1.2
       : (1 - paw.press) * (paw.onMouse ? 4.2 : 10.5) + breath;
 
-    const px = targetX;
-    const py = targetY - liftHeight;
+    const deskX = targetX;
+    const deskY = targetY - liftHeight;
 
-    const sx = 1 + paw.press * 0.11;
-    const sy = 1 - paw.press * 0.14;
+    // Smooth ease curve for sweeping both paws up over the cat's left & right eyes
+    const p = Math.max(0, Math.min(1, privacyBlend));
+    const ease = p * p * (3 - 2 * p);
+    const shyBob = Math.sin(time * 3.1 + (isLeft ? 0 : 0.7)) * 1.35 * ease;
+    const eyeX = isLeft ? 155 : 221;
+    const eyeY = 143 + shyBob;
+    const sweepArcX = (isLeft ? -1 : 1) * Math.sin(p * Math.PI) * 20;
+
+    const px = deskX + (eyeX - deskX) * ease + sweepArcX;
+    const py = deskY + (eyeY - deskY) * ease;
+
+    const deskSx = 1 + paw.press * 0.11;
+    const deskSy = 1 - paw.press * 0.14;
+    const sx = deskSx + (1.36 - deskSx) * ease;
+    const sy = deskSy + (1.28 - deskSy) * ease;
+
     const baseInward = isLeft ? 13 : -13;
-    const rotDeg =
-      baseInward * (1 - paw.press * 0.45) + paw.tilt * 13;
+    const deskRot = baseInward * (1 - paw.press * 0.45) + paw.tilt * 13;
+    const eyeRot = (isLeft ? -26 : 26) + Math.sin(time * 2.4 + (isLeft ? 0 : 1.1)) * 2.2;
+    const rotDeg = deskRot + (eyeRot - deskRot) * ease;
 
     refs.group.setAttribute(
       "transform",
@@ -755,17 +835,26 @@ export class DeskRenderer {
       `rotate(${rotDeg.toFixed(1)}) scale(${sx.toFixed(3)} ${sy.toFixed(3)})`,
     );
 
-    const beanAlpha = sleeping
+    // Hide pink toe beans when paws press gently against the eyes (fluffy backs face viewer)
+    const normalBeanAlpha = sleeping
       ? 0
       : Math.max(0, Math.min(0.92, (1 - paw.press * 1.15) * 0.92));
+    const beanAlpha = normalBeanAlpha * (1 - ease);
     refs.beans.setAttribute("opacity", beanAlpha.toFixed(2));
 
-    refs.shadow.setAttribute("cy", (liftHeight + 7.5).toFixed(1));
-    refs.shadow.setAttribute("rx", (11.5 + paw.press * 3.5).toFixed(1));
-    refs.shadow.setAttribute("ry", (5.0 + paw.press * 2.2).toFixed(1));
+    const shadowCy = (liftHeight + 7.5) * (1 - ease) + 10.5 * ease;
+    refs.shadow.setAttribute("cy", shadowCy.toFixed(1));
+    refs.shadow.setAttribute(
+      "rx",
+      ((11.5 + paw.press * 3.5) * (1 - ease) + 13.5 * ease).toFixed(1),
+    );
+    refs.shadow.setAttribute(
+      "ry",
+      ((5.0 + paw.press * 2.2) * (1 - ease) + 7.5 * ease).toFixed(1),
+    );
     refs.shadow.setAttribute(
       "fill-opacity",
-      (0.11 + paw.press * 0.18).toFixed(2),
+      ((0.11 + paw.press * 0.18) * (1 - ease) + 0.16 * ease).toFixed(2),
     );
   }
 
@@ -844,7 +933,9 @@ export class DeskRenderer {
       }
     }
 
-    if (this.showPaws) {
+    const showPawsNow = this.showPaws || snapshot.privacyBlend > 0.01;
+    this.pawsGroup.style.display = showPawsNow ? "" : "none";
+    if (showPawsNow) {
       // Offset paw strike point slightly lower (+4.5px) so the depressed & glowing keycap peeks cleanly above the cat's toes
       const leftBase = this.showKeyboard
         ? this.kbToStage(snapshot.leftPaw.x, snapshot.leftPaw.y)
@@ -874,6 +965,7 @@ export class DeskRenderer {
         leftTarget.y,
         time,
         sleeping,
+        snapshot.privacyBlend,
       );
       this.renderPaw(
         "right",
@@ -883,7 +975,22 @@ export class DeskRenderer {
         rightTarget.y,
         time,
         sleeping,
+        snapshot.privacyBlend,
       );
+    }
+
+    // Floating fern-green lock shield badge while paws cover eyes
+    if (snapshot.privacyBlend > 0.01) {
+      const pb = snapshot.privacyBlend;
+      const floatY = Math.sin(time * 2.8) * 2.2;
+      const badgeScale = 0.65 + pb * 0.35;
+      this.privacyBadgeGroup.setAttribute("opacity", pb.toFixed(2));
+      this.privacyBadgeGroup.setAttribute(
+        "transform",
+        `translate(258 ${(92 + floatY - pb * 4).toFixed(1)}) rotate(7) scale(${badgeScale.toFixed(3)})`,
+      );
+    } else {
+      this.privacyBadgeGroup.setAttribute("opacity", "0");
     }
 
     // 4. Bold, crystal-clear sculpted 3D floating keycaps (reads effortlessly even at 172x146 pocket size!)

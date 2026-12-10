@@ -1,6 +1,6 @@
 {
   "name": "mofli-deskpet",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Cross-platform Tauri v2 desktop pet built on Mofli with reactive keyboard, mouse, and fluffy cat paws",
   "license": "MIT",

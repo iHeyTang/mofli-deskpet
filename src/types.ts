@@ -4,6 +4,16 @@ import type { BodyMaterial } from "@mofli/grove/rigs/bloub";
 export type HandSide = "left" | "right" | "both";
 export type SpecialKeyKind = "space" | "enter" | "backspace" | "esc" | "modifier";
 
+export type BaseSkinId =
+  | "mofli-dough"
+  | "mofli-bean"
+  | "mofli-stone"
+  | "bloub-reference";
+
+export type EyeStyle = "solid" | "socket";
+
+export type AttachmentParamMap = Record<string, Record<string, number>>;
+
 export interface KeyLayoutItem {
   index: number;
   row: 0 | 1 | 2 | 3;
@@ -16,8 +26,26 @@ export interface KeyLayoutItem {
   special?: SpecialKeyKind;
 }
 
+export interface SavedAppearancePreset {
+  id: string;
+  name: string;
+  skinId: BaseSkinId;
+  shape: number | null;
+  eyeStyle: EyeStyle;
+  bodyColor: string;
+  material: BodyMaterial;
+  attachments: string[];
+  attachmentParams?: AttachmentParamMap;
+  customConfig: PetConfig | null;
+  createdAt: number;
+}
+
 export interface DeskSettings {
   presetId: string;
+  skinId: BaseSkinId;
+  /** Optional override for Bloub rig body contour (0..10), null uses skin's default */
+  shape: number | null;
+  eyeStyle: EyeStyle;
   material: BodyMaterial;
   bodyColor: string;
   showKeyboard: boolean;
@@ -33,8 +61,12 @@ export interface DeskSettings {
   clickThrough: boolean;
   /** Enabled Grove attachment IDs when not using a custom Studio JSON */
   attachments: string[];
+  /** Optional per-attachment parameter overrides (e.g. monocle/glasses size) */
+  attachmentParams?: AttachmentParamMap;
   /** Optional imported PetConfig JSON exported from @mofli/studio */
   customConfig: PetConfig | null;
+  /** User-saved custom appearance presets */
+  savedPresets: SavedAppearancePreset[];
 }
 
 export type GlobalInputEvent =
@@ -94,14 +126,18 @@ export type UpdateState =
   | { kind: "downloading"; progress: number }
   | { kind: "error"; message: string };
 
-export interface FluffyCatPreset {
+export interface CharacterPreset {
   id: string;
   name: string;
   subtitle: string;
-  skinBase: "dough" | "bean" | "stone";
+  group: "cat" | "mofli";
+  skinId: BaseSkinId;
+  shape: number | null;
+  eyeStyle: EyeStyle;
   bodyColor: string;
   paperColor: string;
   pawPadColor: string;
   material: BodyMaterial;
   attachments: readonly string[];
+  attachmentParams?: AttachmentParamMap;
 }

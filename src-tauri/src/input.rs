@@ -3,6 +3,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
+pub static PRIVACY_SHIELD_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyShieldPayload {
+    pub active: bool,
+    pub reason: &'static str,
+}
+
+fn emit_privacy_shield(app: &AppHandle, active: bool, reason: &'static str) {
+    let _ = app.emit("deskpet-privacy-shield", PrivacyShieldPayload { active, reason });
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -202,9 +214,9 @@ mod platform {
         let running = HOOK_RUNNING.load(Ordering::Relaxed);
         let note = if granted {
             if secure {
-                "检测到密码安全输入模式，按键监听已自动静默保护".to_string()
+                "检测到密码 / 敏感输入，猫猫已捂住眼睛并暂停监听按键".to_string()
             } else {
-                "已获得 macOS 输入监控权限（仅读取按键物理位置，不记录字符）".to_string()
+                "已获得 macOS 输入监控权限（仅读取物理键位；密码框自动捂眼并停止监听）".to_string()
             }
         } else {
             "请在「系统设置 → 隐私与安全性 → 输入监控」中勾选本应用，以响应全局按键".to_string()
@@ -379,6 +391,30 @@ mod platform {
     }
 
     pub fn spawn_listener(app: AppHandle) {
+        // Lightweight macOS Secure Event Input watcher (~5.5Hz): detects password fields,
+        // sudo prompts, 1Password, Keychain, etc. immediately so the cat covers its eyes
+        // and keyboard listening halts completely until sensitive input ends.
+        let privacy_app = app.clone();
+        std::thread::Builder::new()
+            .name("mofli-macos-privacy".into())
+            .spawn(move || {
+                let mut last = false;
+                loop {
+                    let active = is_secure_input();
+                    if active != last {
+                        last = active;
+                        PRIVACY_SHIELD_ACTIVE.store(active, Ordering::Relaxed);
+                        emit_privacy_shield(
+                            &privacy_app,
+                            active,
+                            if active { "secure_input" } else { "normal" },
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+            })
+            .ok();
+
         std::thread::Builder::new()
             .name("mofli-macos-input".into())
             .spawn(move || {
@@ -483,23 +519,118 @@ mod platform {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+        GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
+        SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        ES_PASSWORD, GUITHREADINFO, GWL_STYLE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+        SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
+
+    const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 
     static APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
     static LAST_MOVE: Mutex<Option<Instant>> = Mutex::new(None);
 
+    unsafe fn read_window_text(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    unsafe fn read_window_class(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn is_sensitive_window_text(title_lower: &str, class_lower: &str) -> bool {
+        if class_lower.contains("credential") {
+            return true;
+        }
+        const KEYWORDS: &[&str] = &[
+            "1password",
+            "bitwarden",
+            "keepass",
+            "enpass",
+            "dashlane",
+            "lastpass",
+            "credential",
+            "windows security",
+            "windows 安全",
+            "输入密码",
+            "密码",
+            "口令",
+            "passkey",
+            "unlock vault",
+            "解锁密码",
+            "password",
+        ];
+        KEYWORDS.iter().any(|k| title_lower.contains(k))
+    }
+
+    unsafe fn detect_windows_sensitive_input() -> bool {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+
+        // 1. Check focused control's Win32 password style / password mask char
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        if tid != 0 {
+            let mut gti: GUITHREADINFO = std::mem::zeroed();
+            gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(tid, &mut gti) != 0 && !gti.hwndFocus.is_null() {
+                let style = GetWindowLongW(gti.hwndFocus, GWL_STYLE);
+                if (style & ES_PASSWORD) != 0 {
+                    return true;
+                }
+                let mut pw_char: usize = 0;
+                let ok = SendMessageTimeoutW(
+                    gti.hwndFocus,
+                    EM_GETPASSWORDCHAR,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    35,
+                    &mut pw_char,
+                );
+                if ok != 0 && pw_char != 0 {
+                    return true;
+                }
+            }
+        }
+
+        // 2. Check foreground window title & class for password managers / Windows Security / password dialogs
+        let title_lower = read_window_text(fg).to_lowercase();
+        let class_lower = read_window_class(fg).to_lowercase();
+        is_sensitive_window_text(&title_lower, &class_lower)
+    }
+
     pub fn permission_status() -> PermissionStatus {
+        let secure = PRIVACY_SHIELD_ACTIVE.load(Ordering::Relaxed);
         PermissionStatus {
             platform: "windows",
             granted: true,
-            secure_input_active: false,
+            secure_input_active: secure,
             hook_running: HOOK_RUNNING.load(Ordering::Relaxed),
-            note: "Windows 全局键鼠响应已开启（仅读取虚拟键码，不记录字符）".to_string(),
+            note: if secure {
+                "检测到密码 / 敏感输入，猫猫已捂住眼睛并暂停监听按键".to_string()
+            } else {
+                "Windows 全局键鼠响应已开启（仅读取虚拟键码；遇到密码框自动捂眼并停止监听）"
+                    .to_string()
+            },
         }
     }
 
@@ -514,7 +645,7 @@ mod platform {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 && lparam != 0 {
+        if code >= 0 && lparam != 0 && !PRIVACY_SHIELD_ACTIVE.load(Ordering::Relaxed) {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             let msg = wparam as u32;
             if let Ok(guard) = APP_HANDLE.lock() {
@@ -609,6 +740,27 @@ mod platform {
     }
 
     pub fn spawn_listener(app: AppHandle) {
+        let privacy_app = app.clone();
+        std::thread::Builder::new()
+            .name("mofli-win-privacy".into())
+            .spawn(move || {
+                let mut last = false;
+                loop {
+                    let active = unsafe { detect_windows_sensitive_input() };
+                    if active != last {
+                        last = active;
+                        PRIVACY_SHIELD_ACTIVE.store(active, Ordering::Relaxed);
+                        emit_privacy_shield(
+                            &privacy_app,
+                            active,
+                            if active { "secure_input" } else { "normal" },
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(220));
+                }
+            })
+            .ok();
+
         if let Ok(mut slot) = APP_HANDLE.lock() {
             *slot = Some(app);
         }
