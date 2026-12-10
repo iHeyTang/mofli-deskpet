@@ -98,7 +98,7 @@ export class DeskWorkshopUI {
   private closing = false;
   private settings: DeskSettings;
   private permission: InputPermissionStatus | null = null;
-  private appMeta: AppMetaInfo = { version: "0.1.1", updaterConfigured: false };
+  private appMeta: AppMetaInfo = { version: "0.1.2", updaterConfigured: false };
   private updateState: UpdateState = { kind: "idle" };
   private callbacks: WorkshopCallbacks;
 

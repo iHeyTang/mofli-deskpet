@@ -1,6 +1,6 @@
 [package]
 name = "mofli-deskpet"
-version = "0.1.1"
+version = "0.1.2"
 description = "Mofli cross-platform desktop pet with reactive keyboard and mouse accessories"
 authors = ["Mofli"]
 license = "MIT"

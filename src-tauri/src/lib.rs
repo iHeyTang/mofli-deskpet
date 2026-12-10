@@ -2,13 +2,24 @@ mod input;
 
 use input::PermissionStatus;
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::window::Color;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,
 };
+
+static SETTINGS_CREATING: AtomicBool = AtomicBool::new(false);
+
+struct SettingsCreateGuard;
+impl Drop for SettingsCreateGuard {
+    fn drop(&mut self) {
+        SETTINGS_CREATING.store(false, Ordering::Release);
+    }
+}
 
 const BASE_WINDOW_W: f64 = 172.0;
 const BASE_WINDOW_H: f64 = 146.0;
@@ -155,11 +166,31 @@ fn set_window_scale(app: AppHandle, scale: f64) -> Result<(), String> {
     resize_anchored_bottom_right(&app, BASE_WINDOW_W * clamped, BASE_WINDOW_H * clamped)
 }
 
+/// Must always be called off the main UI thread (e.g. via `spawn_blocking` or an `async` command).
+/// On Windows, calling `WebviewWindowBuilder::build()` synchronously inside a Tauri command or
+/// Win32 tray event handler deadlocks WebView2 initialization (wry#583), leaving a white window.
 fn ensure_and_show_settings(
     app: &AppHandle,
     tab: Option<String>,
     check_update: bool,
 ) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.unminimize();
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = win.emit("settings-shown", SettingsShowPayload { tab, check_update });
+        return Ok(());
+    }
+
+    if SETTINGS_CREATING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _guard = SettingsCreateGuard;
+
     if let Some(win) = app.get_webview_window("settings") {
         let _ = win.unminimize();
         let _ = win.center();
@@ -183,6 +214,7 @@ fn ensure_and_show_settings(
         .title("Mofli 桌宠工坊")
         .inner_size(SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
         .min_inner_size(760.0, 560.0)
+        .background_color(Color(249, 246, 240, 255))
         .resizable(true)
         .decorations(true)
         .shadow(true)
@@ -221,13 +253,30 @@ fn toggle_settings_window_inner(app: &AppHandle) -> Result<(), String> {
     ensure_and_show_settings(app, None, false)
 }
 
+fn spawn_open_settings(app: &AppHandle, tab: Option<String>, check_update: bool) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = ensure_and_show_settings(&handle, tab, check_update);
+    });
+}
+
+fn spawn_toggle_settings(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = toggle_settings_window_inner(&handle);
+    });
+}
+
 #[tauri::command]
-fn open_settings_window(
+async fn open_settings_window(
     app: AppHandle,
     tab: Option<String>,
     check_update: Option<bool>,
 ) -> Result<(), String> {
-    ensure_and_show_settings(&app, tab, check_update.unwrap_or(false))
+    let check = check_update.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || ensure_and_show_settings(&app, tab, check))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -344,10 +393,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 "quit" => app.exit(0),
                 "reset-position" => position_bottom_right(app),
                 "toggle-settings" => {
-                    let _ = toggle_settings_window_inner(app);
+                    spawn_toggle_settings(app);
                 }
                 "check-update" => {
-                    let _ = ensure_and_show_settings(app, Some("prefs".into()), true);
+                    spawn_open_settings(app, Some("prefs".into()), true);
                 }
                 action => {
                     let _ = app.emit("deskpet-tray", action);
@@ -361,7 +410,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let _ = toggle_settings_window_inner(tray.app_handle());
+                spawn_toggle_settings(tray.app_handle());
             }
         });
 

@@ -40,6 +40,7 @@ export interface PendingUpdate {
 
 export interface DesktopBridge {
   readonly isTauri: boolean;
+  readonly windowLabel: string;
   onInput(cb: (event: GlobalInputEvent) => void): () => void;
   onTrayAction(cb: (action: TrayAction) => void): () => void;
   onSettingsSync(cb: (next: DeskSettings) => void): () => void;
@@ -110,8 +111,11 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       import("@tauri-apps/api/window"),
     ]);
 
+    const currentWin = getCurrentWindow();
+
     return {
       isTauri: true,
+      windowLabel: currentWin.label,
       onInput(cb) {
         return makeTauriListener<GlobalInputEvent>(listen, "deskpet-input", cb);
       },
@@ -251,6 +255,7 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
   // Browser preview fallback
   return {
     isTauri: false,
+    windowLabel: "main",
     onInput(cb) {
       const onKeyDown = (e: KeyboardEvent) => {
         const tag = (e.target as HTMLElement | null)?.tagName;
@@ -342,7 +347,7 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       return () => {};
     },
     async getAppMeta() {
-      return { version: "0.1.1", updaterConfigured: false };
+      return { version: "0.1.2", updaterConfigured: false };
     },
     async checkForUpdate() {
       return null;

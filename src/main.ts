@@ -52,7 +52,7 @@ function createUpdaterController(
   bridge: DesktopBridge,
   workshop: DeskWorkshopUI,
 ) {
-  let appMeta: AppMetaInfo = { version: "0.1.1", updaterConfigured: false };
+  let appMeta: AppMetaInfo = { version: "0.1.2", updaterConfigured: false };
   let pendingUpdate: PendingUpdate | null = null;
 
   const runUpdateCheck = async (silent = false) => {
@@ -508,11 +508,18 @@ async function bootstrap() {
   const bridge = await createDesktopBridge();
   const params = new URLSearchParams(window.location.search);
 
-  if (params.get("window") === "settings") {
+  if (params.get("window") === "settings" || bridge.windowLabel === "settings") {
     await bootstrapSettingsWindow(appRoot, bridge, params);
   } else {
     await bootstrapPetWindow(appRoot, bridge);
   }
 }
 
-void bootstrap();
+void bootstrap().catch((err) => {
+  console.error("Mofli Deskpet bootstrap failed:", err);
+  const appRoot = document.getElementById("app");
+  if (!appRoot) return;
+  document.body.classList.add("settings-window");
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  appRoot.innerHTML = `<div style="padding:24px;font-family:system-ui,sans-serif;color:#221f1b;background:#f9f6f0;height:100%;overflow:auto"><h3 style="margin:0 0 8px">Mofli 桌宠启动异常</h3><pre style="white-space:pre-wrap;font-size:12px;color:#726b60">${msg.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c] ?? c)}</pre></div>`;
+});
