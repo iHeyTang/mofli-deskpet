@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "mofli-deskpet"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

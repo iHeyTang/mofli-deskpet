@@ -35,14 +35,12 @@ function createPreviewPet(
   stage.className = "pet-stage workshop-preview-stage";
   const petHost = document.createElement("div");
   petHost.className = "mofli-pet-host";
-  const deskHost = document.createElement("div");
-  deskHost.className = "desk-overlay-host";
-  stage.append(petHost, deskHost);
+  stage.append(petHost);
   mount.append(stage);
 
   // Preview always uses fixed scale=1 inside its showcase frame so changing
   // desktop pet scale doesn't shrink/clip the studio preview.
-  return new DeskPetController(stage, petHost, deskHost, {
+  return new DeskPetController(stage, petHost, {
     ...settings,
     scale: 1,
   });
@@ -52,7 +50,7 @@ function createUpdaterController(
   bridge: DesktopBridge,
   workshop: DeskWorkshopUI,
 ) {
-  let appMeta: AppMetaInfo = { version: "0.1.2", updaterConfigured: false };
+  let appMeta: AppMetaInfo = { version: "0.2.0", updaterConfigured: false };
   let pendingUpdate: PendingUpdate | null = null;
 
   const runUpdateCheck = async (silent = false) => {
@@ -267,10 +265,7 @@ async function bootstrapPetWindow(
   const petHost = document.createElement("div");
   petHost.className = "mofli-pet-host";
 
-  const deskHost = document.createElement("div");
-  deskHost.className = "desk-overlay-host";
-
-  stage.append(petHost, deskHost);
+  stage.append(petHost);
   shell.append(stage);
   appRoot.append(shell);
 
@@ -289,7 +284,7 @@ async function bootstrapPetWindow(
     }
   };
 
-  const controller = new DeskPetController(stage, petHost, deskHost, settings, {
+  const controller = new DeskPetController(stage, petHost, settings, {
     onSnapshot(snapshot, mode) {
       pill?.setMode(mode);
       if (bridge.isTauri) {
@@ -482,12 +477,20 @@ async function bootstrapPetWindow(
       );
     } else if (action === "toggle-keyboard") {
       applySettingsLocal(
-        { ...settings, showKeyboard: !settings.showKeyboard },
+        {
+          ...settings,
+          propId: "desk-workstation",
+          showKeyboard: !settings.showKeyboard,
+        },
         true,
       );
     } else if (action === "toggle-mouse") {
       applySettingsLocal(
-        { ...settings, showMouse: !settings.showMouse },
+        {
+          ...settings,
+          propId: "desk-workstation",
+          showMouse: !settings.showMouse,
+        },
         true,
       );
     } else if (action === "toggle-sleep") {

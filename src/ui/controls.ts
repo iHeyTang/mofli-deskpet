@@ -4,6 +4,8 @@ import {
   ALL_ACCESSORIES,
   BASE_SKIN_OPTIONS,
   BODY_COLOR_SWATCHES,
+  DESK_PROP_OPTIONS,
+  DESK_THEME_OPTIONS,
   EYE_STYLE_OPTIONS,
   FLUFFY_CAT_PRESETS,
   MATERIAL_OPTIONS,
@@ -19,6 +21,7 @@ import {
 import {
   getAccessoryThumbnailSvg,
   getPresetThumbnailSvg,
+  getPropThumbnailSvg,
 } from "../pet/thumbnails.js";
 import type {
   AppMetaInfo,
@@ -98,7 +101,7 @@ export class DeskWorkshopUI {
   private closing = false;
   private settings: DeskSettings;
   private permission: InputPermissionStatus | null = null;
-  private appMeta: AppMetaInfo = { version: "0.1.2", updaterConfigured: false };
+  private appMeta: AppMetaInfo = { version: "0.2.0", updaterConfigured: false };
   private updateState: UpdateState = { kind: "idle" };
   private callbacks: WorkshopCallbacks;
 
@@ -122,6 +125,13 @@ export class DeskWorkshopUI {
   private accTabBadge!: HTMLSpanElement;
   private accCountBadge!: HTMLSpanElement;
   private clearAccBtn!: HTMLButtonElement;
+  private propHintEl!: HTMLSpanElement;
+  private propGridHost!: HTMLDivElement;
+  private propConfigCard!: HTMLDivElement;
+  private deskThemeBlock!: HTMLDivElement;
+  private keycapSwitchRow!: HTMLLabelElement;
+  private keyboardSwitchRow!: HTMLLabelElement;
+  private mouseSwitchRow!: HTMLLabelElement;
   private autostartInput!: HTMLInputElement;
   private autostartEnabled = false;
   private toastTimer: number | null = null;
@@ -551,7 +561,7 @@ export class DeskWorkshopUI {
     tabBar.className = "segmented-tabs";
     const tabs: { id: WorkshopTab; icon: IconName; label: string }[] = [
       { id: "appearance", icon: "palette", label: "外观工坊" },
-      { id: "desk", icon: "keyboard", label: "键鼠桌搭" },
+      { id: "desk", icon: "keyboard", label: "桌搭道具" },
       { id: "prefs", icon: "sliders", label: "偏好与更新" },
     ];
     for (const t of tabs) {
@@ -1068,90 +1078,148 @@ export class DeskWorkshopUI {
     const panel = document.createElement("div");
     panel.className = "tab-panel";
 
-    const sliderCard = document.createElement("div");
-    sliderCard.className = "group-card padded";
-    sliderCard.append(this.cardHead("漂浮键帽尺寸"));
-    sliderCard.append(
+    // Card 1: 11 Mofli 0.4.0 interactive stage props + paws-only option
+    const propCard = document.createElement("div");
+    propCard.className = "group-card padded";
+    const propHead = this.cardHead("交互桌面道具");
+    this.propHintEl = document.createElement("span");
+    this.propHintEl.className = "head-sub-badge";
+    propHead.append(this.propHintEl);
+    propCard.append(propHead);
+
+    this.propGridHost = document.createElement("div");
+    this.propGridHost.className = "prop-visual-grid";
+    propCard.append(this.propGridHost);
+    this.renderPropGrid();
+    panel.append(propCard);
+
+    // Card 2: Prop size + workstation theme (shown only when relevant)
+    this.propConfigCard = document.createElement("div");
+    this.propConfigCard.className = "group-card padded";
+    this.propConfigCard.append(this.cardHead("道具样式与比例"));
+
+    this.deskThemeBlock = document.createElement("div");
+    this.deskThemeBlock.className = "desk-theme-block";
+    const themeLabel = document.createElement("span");
+    themeLabel.className = "range-label";
+    themeLabel.textContent = "键鼠配色主题";
+    const themeRow = document.createElement("div");
+    themeRow.className = "desk-theme-row";
+    for (const theme of DESK_THEME_OPTIONS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "theme-chip";
+      btn.dataset.deskTheme = theme.id;
+      const swatch = document.createElement("span");
+      swatch.className = "mini-color-dot";
+      swatch.style.background = theme.swatch;
+      btn.append(swatch, document.createTextNode(theme.label));
+      btn.addEventListener("click", () => {
+        this.emit({ ...this.settings, deskTheme: theme.id });
+      });
+      themeRow.append(btn);
+    }
+    this.deskThemeBlock.append(themeLabel, themeRow);
+    this.propConfigCard.append(this.deskThemeBlock);
+
+    this.propConfigCard.append(
       this.makeRangeRow(
-        "缩放比例",
-        "floatingKeyScale",
-        0,
-        1.8,
+        "道具与键帽尺寸",
+        "propSize",
+        0.75,
+        1.25,
         0.05,
-        (v) => (v === 0 ? "关闭" : `${Math.round(v * 100)}%`),
+        (v) => `${Math.round(v * 100)}%`,
       ),
     );
     const quickRow = document.createElement("div");
     quickRow.className = "quick-scale-row";
     for (const opt of [
-      { label: "关闭", val: 0 },
-      { label: "小巧 75%", val: 0.75 },
+      { label: "小巧 85%", val: 0.85 },
       { label: "标准 100%", val: 1 },
-      { label: "清晰 135%", val: 1.35 },
+      { label: "醒目 120%", val: 1.2 },
     ]) {
       const qBtn = document.createElement("button");
       qBtn.type = "button";
       qBtn.className = "quick-chip";
-      qBtn.dataset.quickKeyScale = String(opt.val);
+      qBtn.dataset.quickPropSize = String(opt.val);
       qBtn.textContent = opt.label;
       qBtn.addEventListener("click", () => {
-        this.emit({ ...this.settings, floatingKeyScale: opt.val });
+        this.emit({ ...this.settings, propSize: opt.val });
       });
       quickRow.append(qBtn);
     }
-    sliderCard.append(quickRow);
-    panel.append(sliderCard);
+    this.propConfigCard.append(quickRow);
+    panel.append(this.propConfigCard);
 
+    // Card 3: Native 3D paws & keyboard/mouse/keycap toggles
     const card = document.createElement("div");
     card.className = "group-card";
-    const switches: {
-      key:
-        | "showKeyboard"
-        | "showMouse"
-        | "showPaws"
-        | "showKeyLabels"
-        | "showDeskEdge";
-      icon: IconName;
-      title: string;
-      desc: string;
-    }[] = [
-      {
-        key: "showKeyboard",
-        icon: "keyboard",
-        title: "机械键盘",
-        desc: "单键深按与垫片微弹反馈",
-      },
-      {
-        key: "showMouse",
-        icon: "mouse",
-        title: "无线鼠标与鼠垫",
-        desc: "滑移追踪、点击水波纹与滚轮",
-      },
-      {
-        key: "showPaws",
-        icon: "paw",
-        title: "毛绒肉垫猫爪",
-        desc: "自动同步毛色与键鼠切换",
-      },
-      {
-        key: "showKeyLabels",
-        icon: "type",
-        title: "漂浮键帽字母",
-        desc: "关闭则仅显示隐私圆点",
-      },
-      {
-        key: "showDeskEdge",
-        icon: "desk",
-        title: "桌面边缘",
-        desc: "承托键鼠的极简桌沿",
-      },
-    ];
-    for (const sw of switches) {
-      card.append(this.makeSwitchRow(sw.icon, sw.title, sw.desc, sw.key));
-    }
+    card.append(
+      this.makeSwitchRow(
+        "paw",
+        "3D 灵动小爪",
+        "原生 3D 球面敲键、握道具与自动捂眼，同步毛绒/丝绒材质",
+        "showPaws",
+      ),
+    );
+    this.keycapSwitchRow = this.makeSwitchRow(
+      "type",
+      "立体漂浮键帽",
+      "敲击键盘时在上方弹出 3D 矢量键帽（密码输入时自动屏蔽）",
+      "showKeyLabels",
+    );
+    this.keyboardSwitchRow = this.makeSwitchRow(
+      "keyboard",
+      "机械键盘",
+      "在键鼠桌搭中显示机械键盘",
+      "showKeyboard",
+    );
+    this.mouseSwitchRow = this.makeSwitchRow(
+      "mouse",
+      "无线鼠标",
+      "在键鼠桌搭中显示无线鼠标与滚轮",
+      "showMouse",
+    );
+    card.append(
+      this.keycapSwitchRow,
+      this.keyboardSwitchRow,
+      this.mouseSwitchRow,
+    );
     panel.append(card);
 
     return panel;
+  }
+
+  private renderPropGrid() {
+    if (!this.propGridHost) return;
+    this.propGridHost.innerHTML = "";
+    for (const prop of DESK_PROP_OPTIONS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "acc-card prop-card";
+      btn.dataset.propId = prop.id;
+      btn.classList.toggle("active", this.settings.propId === prop.id);
+      btn.title = prop.hint;
+
+      const preview = document.createElement("div");
+      preview.className = "acc-card-preview prop-card-preview";
+      preview.innerHTML = getPropThumbnailSvg(prop.id, this.settings.deskTheme);
+
+      const label = document.createElement("span");
+      label.className = "acc-card-label";
+      label.textContent = prop.label;
+
+      const check = document.createElement("span");
+      check.className = "acc-card-check";
+      check.append(makeIcon("check"));
+
+      btn.append(preview, label, check);
+      btn.addEventListener("click", () => {
+        this.emit({ ...this.settings, propId: prop.id });
+      });
+      this.propGridHost.append(btn);
+    }
   }
 
   private buildPrefsTab(): HTMLDivElement {
@@ -1315,7 +1383,6 @@ export class DeskWorkshopUI {
       | "showMouse"
       | "showPaws"
       | "showKeyLabels"
-      | "showDeskEdge"
       | "trackGaze",
   ): HTMLLabelElement {
     const row = document.createElement("label");
@@ -1356,7 +1423,7 @@ export class DeskWorkshopUI {
 
   private makeRangeRow(
     label: string,
-    key: "scale" | "floatingKeyScale" | "idleSleepSeconds",
+    key: "scale" | "propSize" | "idleSleepSeconds",
     min: number,
     max: number,
     step: number,
@@ -1393,7 +1460,7 @@ export class DeskWorkshopUI {
   }
 
   private updateRangeEl(
-    key: "scale" | "floatingKeyScale" | "idleSleepSeconds",
+    key: "scale" | "propSize" | "idleSleepSeconds",
     value: number,
     text: string,
   ) {
@@ -1440,10 +1507,59 @@ export class DeskWorkshopUI {
           | "showMouse"
           | "showPaws"
           | "showKeyLabels"
-          | "showDeskEdge"
           | "trackGaze";
         input.checked = Boolean(this.settings[key]);
       });
+
+    // Update interactive prop cards & context-sensitive options
+    const activePropMeta = DESK_PROP_OPTIONS.find(
+      (p) => p.id === this.settings.propId,
+    );
+    if (this.propHintEl && activePropMeta) {
+      this.propHintEl.textContent = activePropMeta.hint;
+    }
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-prop-id]")
+      .forEach((btn) => {
+        const id = btn.dataset.propId!;
+        btn.classList.toggle("active", id === this.settings.propId);
+        if (id === "desk-workstation") {
+          const preview = btn.querySelector<HTMLDivElement>(".prop-card-preview");
+          if (preview && preview.dataset.theme !== this.settings.deskTheme) {
+            preview.dataset.theme = this.settings.deskTheme;
+            preview.innerHTML = getPropThumbnailSvg(
+              "desk-workstation",
+              this.settings.deskTheme,
+            );
+          }
+        }
+      });
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-desk-theme]")
+      .forEach((btn) => {
+        btn.classList.toggle(
+          "active",
+          btn.dataset.deskTheme === this.settings.deskTheme,
+        );
+      });
+    if (this.propConfigCard) {
+      this.propConfigCard.hidden = this.settings.propId === "none";
+    }
+    if (this.deskThemeBlock) {
+      this.deskThemeBlock.hidden =
+        !activePropMeta?.supportsWorkstationParts;
+    }
+    if (this.keycapSwitchRow) {
+      this.keycapSwitchRow.hidden = !activePropMeta?.supportsKeycaps;
+    }
+    if (this.keyboardSwitchRow) {
+      this.keyboardSwitchRow.hidden =
+        !activePropMeta?.supportsWorkstationParts;
+    }
+    if (this.mouseSwitchRow) {
+      this.mouseSwitchRow.hidden =
+        !activePropMeta?.supportsWorkstationParts;
+    }
 
     this.card
       .querySelectorAll<HTMLButtonElement>("[data-skin-id]")
@@ -1523,12 +1639,12 @@ export class DeskWorkshopUI {
     }
 
     this.card
-      .querySelectorAll<HTMLButtonElement>("[data-quick-key-scale]")
+      .querySelectorAll<HTMLButtonElement>("[data-quick-prop-size]")
       .forEach((btn) => {
         btn.classList.toggle(
           "active",
           Math.abs(
-            Number(btn.dataset.quickKeyScale) - this.settings.floatingKeyScale,
+            Number(btn.dataset.quickPropSize) - this.settings.propSize,
           ) < 0.01,
         );
       });
@@ -1549,11 +1665,9 @@ export class DeskWorkshopUI {
       `${Math.round(this.settings.scale * 100)}%`,
     );
     this.updateRangeEl(
-      "floatingKeyScale",
-      this.settings.floatingKeyScale,
-      this.settings.floatingKeyScale === 0
-        ? "关闭"
-        : `${Math.round(this.settings.floatingKeyScale * 100)}%`,
+      "propSize",
+      this.settings.propSize,
+      `${Math.round(this.settings.propSize * 100)}%`,
     );
     this.updateRangeEl(
       "idleSleepSeconds",

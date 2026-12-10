@@ -347,7 +347,7 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       return () => {};
     },
     async getAppMeta() {
-      return { version: "0.1.2", updaterConfigured: false };
+      return { version: "0.2.0", updaterConfigured: false };
     },
     async checkForUpdate() {
       return null;

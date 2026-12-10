@@ -6,8 +6,20 @@ import {
   type PetConfig,
 } from "@mofli/core";
 import { createSvgRenderer } from "@mofli/core/browser";
-import { bloubRig, doughSkin, grovePack } from "@mofli/grove";
-import type { CharacterPreset, SavedAppearancePreset } from "../types.js";
+import {
+  DESK_PROP_THEMES,
+  bloubRig,
+  defineDeskSetup,
+  deskProps,
+  doughSkin,
+  parts,
+  type DeskPropThemeId,
+} from "@mofli/grove";
+import type {
+  CharacterPreset,
+  DeskPropId,
+  SavedAppearancePreset,
+} from "../types.js";
 import {
   DEFAULT_SETTINGS,
   buildPetConfig,
@@ -15,11 +27,16 @@ import {
 } from "./presets.js";
 
 const attachmentById = new Map<string, Attachment>(
-  grovePack.attachments.map((entry) => [entry.attachment.id, entry.attachment]),
+  parts.map((entry) => [entry.attachment.id, entry.attachment]),
+);
+
+const propById = new Map<string, Attachment>(
+  deskProps.map((entry) => [entry.attachment.id, entry.attachment]),
 );
 
 const accessoryThumbCache = new Map<string, string>();
 const presetThumbCache = new Map<string, string>();
+const propThumbCache = new Map<string, string>();
 const thumbRegistry = createDeskRegistry();
 
 let measureHost: HTMLDivElement | null = null;
@@ -27,15 +44,16 @@ function getMeasureHost(): HTMLDivElement {
   if (!measureHost || !document.body.contains(measureHost)) {
     measureHost = document.createElement("div");
     measureHost.style.cssText =
-      "position:fixed;left:-9999px;top:-9999px;width:140px;height:140px;visibility:hidden;pointer-events:none;overflow:visible;";
+      "position:fixed;left:-9999px;top:-9999px;width:160px;height:160px;visibility:hidden;pointer-events:none;overflow:visible;";
     document.body.append(measureHost);
   }
   return measureHost;
 }
 
 /**
- * Render and cache a crisp standalone SVG illustration for any Grove accessory.
- * Uses upright neutral headMounts + tight getBBox() viewBox crop (zero WebGL contexts).
+ * Render and cache a crisp standalone SVG illustration for any of the 53 Grove wearables.
+ * Body-surface markings (calico, tabby, panda, belly, ombre) render directly on a dough body;
+ * all other accessories use upright neutral headMounts + tight getBBox() crop (zero WebGL contexts).
  */
 export function getAccessoryThumbnailSvg(attachmentId: string): string {
   const cached = accessoryThumbCache.get(attachmentId);
@@ -50,18 +68,35 @@ export function getAccessoryThumbnailSvg(attachmentId: string): string {
   host.append(wrapper);
 
   try {
-    const renderer = createSvgRenderer(wrapper);
+    const renderer = createSvgRenderer(wrapper, { surfaceMode: "none" });
+    const isSurfaceDecal = attachment.slot === "body.surface";
+    const decalBodyColor =
+      attachmentId === "calico-coat" || attachmentId === "panda-face"
+        ? "#ede6da"
+        : attachmentId === "tabby-stripes"
+          ? "#e0824a"
+          : "#c97948";
     const previewSkin = {
       ...structuredClone(doughSkin),
-      colors: { body: "#26231f", paper: "#fffdf9" },
-      variants: { ...(doughSkin.variants ?? {}), material: "matte" },
+      colors: {
+        body: isSurfaceDecal ? decalBodyColor : "#26231f",
+        paper:
+          attachmentId === "calico-coat" || attachmentId === "panda-face"
+            ? "#26231f"
+            : "#fffdf9",
+      },
+      variants: {
+        ...(doughSkin.variants ?? {}),
+        material: "matte",
+        hands: "none",
+      },
     };
     const frame = new PetEngine(bloubRig, previewSkin, {
       rigConfig: structuredClone(doughSkin.rigConfig ?? {}),
       pose: { state: 0, expression: -1 },
     }).sample(1, true);
 
-    if (frame.mounts?.[attachment.mount]) {
+    if (!isSurfaceDecal && frame.mounts?.[attachment.mount]) {
       const neutral = headMounts({
         center: { x: 0, y: 0 },
         radius: 100,
@@ -101,30 +136,37 @@ export function getAccessoryThumbnailSvg(attachmentId: string): string {
       [{ id: "preview", attachment }],
       1,
     );
-    mounted.shapes = mounted.shapes.filter((s) =>
-      s.id.startsWith("attachment-preview-"),
-    );
 
-    if (attachment.mount === "character.orbit") {
-      mounted.shapes.unshift({
-        id: "orbit-preview-guide",
-        kind: "ellipse",
-        attrs: {
-          cx: 0,
-          cy: -10,
-          rx: 56,
-          ry: 48,
-          fill: "#26231f",
-          opacity: 0.12,
-        },
-      });
+    if (!isSurfaceDecal) {
+      mounted.shapes = mounted.shapes.filter((s) =>
+        s.id.startsWith("attachment-preview-"),
+      );
+      if (attachment.mount === "character.orbit") {
+        mounted.shapes.unshift({
+          id: "orbit-preview-guide",
+          kind: "ellipse",
+          attrs: {
+            cx: 0,
+            cy: -10,
+            rx: 56,
+            ry: 48,
+            fill: "#26231f",
+            opacity: 0.12,
+          },
+        });
+      }
     }
 
     renderer.render(mounted);
 
-    const box = renderer.svg.getBBox();
+    const boxTarget = isSurfaceDecal
+      ? ((renderer.svg.querySelector("path") as SVGGraphicsElement | null) ??
+          renderer.svg)
+      : renderer.svg;
+    const box = boxTarget.getBBox();
     if (box.width > 0.5 && box.height > 0.5) {
-      const pad = Math.max(box.width, box.height) * 0.16 + 3;
+      const pad =
+        Math.max(box.width, box.height) * (isSurfaceDecal ? 0.14 : 0.16) + 3;
       renderer.svg.setAttribute(
         "viewBox",
         `${(box.x - pad).toFixed(2)} ${(box.y - pad).toFixed(2)} ${(box.width + pad * 2).toFixed(2)} ${(box.height + pad * 2).toFixed(2)}`,
@@ -145,9 +187,100 @@ export function getAccessoryThumbnailSvg(attachmentId: string): string {
 }
 
 /**
- * Render and cache a pure-SVG character portrait for preset cards (uses matte vector
- * rendering so we never spawn extra WebGL2 contexts, while faithfully showing skin shape,
- * eye style, color, and all equipped accessories).
+ * Render and cache a crisp standalone SVG illustration for any of the 11 Mofli 0.4.0
+ * interactive stage props (or a paws-only mini pet for "none").
+ */
+export function getPropThumbnailSvg(
+  propId: DeskPropId,
+  deskTheme: DeskPropThemeId = "retro",
+): string {
+  const sig = propId === "desk-workstation" ? `${propId}:${deskTheme}` : propId;
+  const cached = propThumbCache.get(sig);
+  if (cached !== undefined) return cached;
+
+  const host = getMeasureHost();
+  const wrapper = document.createElement("div");
+  wrapper.style.cssText = "width:140px;height:140px;";
+  host.append(wrapper);
+
+  try {
+    const renderer = createSvgRenderer(wrapper, { surfaceMode: "none" });
+    const previewSkin = {
+      ...structuredClone(doughSkin),
+      colors: { body: "#26231f", paper: "#fffdf9" },
+      variants: {
+        ...(doughSkin.variants ?? {}),
+        material: "matte",
+        hands: propId === "none" ? "paws" : "none",
+      },
+    };
+    const engine = new PetEngine(bloubRig, previewSkin, {
+      rigConfig: structuredClone(doughSkin.rigConfig ?? {}),
+      pose: { state: 0, expression: -1 },
+    });
+    const frame = engine.sample(1, true);
+
+    if (propId === "none") {
+      renderer.render(frame);
+      const box = renderer.svg.getBBox();
+      if (box.width > 1 && box.height > 1) {
+        const pad = Math.max(box.width, box.height) * 0.16 + 4;
+        renderer.svg.setAttribute(
+          "viewBox",
+          `${(box.x - pad).toFixed(2)} ${(box.y - pad).toFixed(2)} ${(box.width + pad * 2).toFixed(2)} ${(box.height + pad * 2).toFixed(2)}`,
+        );
+      }
+    } else {
+      const attachment =
+        propId === "desk-workstation"
+          ? defineDeskSetup({
+              id: "desk-workstation",
+              theme: DESK_PROP_THEMES[deskTheme] ?? DESK_PROP_THEMES.retro,
+              floatingKeys: false,
+            })
+          : propById.get(propId);
+      if (!attachment) {
+        renderer.destroy();
+        return "";
+      }
+
+      const mounted = composeAttachments(
+        frame,
+        [{ id: "preview", attachment, parameters: { size: 1 } }],
+        1,
+      );
+      mounted.shapes = mounted.shapes.filter((s) =>
+        s.id.startsWith("attachment-preview-"),
+      );
+      renderer.render(mounted);
+
+      const box = renderer.svg.getBBox();
+      if (box.width > 0.5 && box.height > 0.5) {
+        const pad = Math.max(box.width, box.height) * 0.14 + 3;
+        renderer.svg.setAttribute(
+          "viewBox",
+          `${(box.x - pad).toFixed(2)} ${(box.y - pad).toFixed(2)} ${(box.width + pad * 2).toFixed(2)} ${(box.height + pad * 2).toFixed(2)}`,
+        );
+      }
+    }
+
+    renderer.svg.setAttribute("class", "thumb-svg prop-thumb-svg");
+    renderer.svg.removeAttribute("style");
+
+    const html = renderer.svg.outerHTML;
+    renderer.destroy();
+    propThumbCache.set(sig, html);
+    return html;
+  } catch {
+    return "";
+  } finally {
+    wrapper.remove();
+  }
+}
+
+/**
+ * Render and cache a pure-SVG character portrait for preset cards (matte vector rendering,
+ * zero extra WebGL2 contexts, faithfully showing skin shape, markings, color, and accessories).
  */
 export function getPresetThumbnailSvg(
   preset: CharacterPreset | SavedAppearancePreset,
@@ -171,7 +304,11 @@ export function getPresetThumbnailSvg(
     if (customConfig) {
       config = structuredClone(customConfig);
       if (config.skin?.variants) {
-        config.skin.variants = { ...config.skin.variants, material: "matte" };
+        config.skin.variants = {
+          ...config.skin.variants,
+          material: "matte",
+          hands: "none",
+        };
       }
     } else {
       config = buildPetConfig({
@@ -182,6 +319,7 @@ export function getPresetThumbnailSvg(
         eyeStyle: preset.eyeStyle,
         bodyColor: preset.bodyColor,
         material: "matte",
+        showPaws: false,
         attachments: [...preset.attachments],
         attachmentParams: preset.attachmentParams ?? {},
         customConfig: null,
@@ -192,7 +330,7 @@ export function getPresetThumbnailSvg(
     const frame = resolved.engine.sample(1, true);
     const composed = composeAttachments(frame, resolved.instances, 1);
 
-    const renderer = createSvgRenderer(wrapper);
+    const renderer = createSvgRenderer(wrapper, { surfaceMode: "none" });
     renderer.render(composed);
 
     const box = renderer.svg.getBBox();

@@ -21,8 +21,8 @@ impl Drop for SettingsCreateGuard {
     }
 }
 
-const BASE_WINDOW_W: f64 = 172.0;
-const BASE_WINDOW_H: f64 = 146.0;
+const BASE_WINDOW_W: f64 = 180.0;
+const BASE_WINDOW_H: f64 = 180.0;
 const SETTINGS_WINDOW_W: f64 = 860.0;
 const SETTINGS_WINDOW_H: f64 = 620.0;
 

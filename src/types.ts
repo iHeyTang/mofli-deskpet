@@ -1,8 +1,6 @@
 import type { PetConfig } from "@mofli/core";
+import type { DeskPropThemeId } from "@mofli/grove";
 import type { BodyMaterial } from "@mofli/grove/rigs/bloub";
-
-export type HandSide = "left" | "right" | "both";
-export type SpecialKeyKind = "space" | "enter" | "backspace" | "esc" | "modifier";
 
 export type BaseSkinId =
   | "mofli-dough"
@@ -12,19 +10,21 @@ export type BaseSkinId =
 
 export type EyeStyle = "solid" | "socket";
 
-export type AttachmentParamMap = Record<string, Record<string, number>>;
+export type DeskPropId =
+  | "none"
+  | "desk-workstation"
+  | "desk-laptop"
+  | "desk-tablet"
+  | "prop-guitar"
+  | "prop-gamepad"
+  | "prop-synth"
+  | "prop-book"
+  | "prop-mug"
+  | "prop-mic"
+  | "prop-muyu"
+  | "prop-camera";
 
-export interface KeyLayoutItem {
-  index: number;
-  row: 0 | 1 | 2 | 3;
-  /** Center X in local keyboard coordinates (0..1) */
-  x: number;
-  /** Width in local keyboard coordinates (0..1) */
-  w: number;
-  hand: HandSide;
-  accent?: "esc" | "enter" | "space";
-  special?: SpecialKeyKind;
-}
+export type AttachmentParamMap = Record<string, Record<string, number>>;
 
 export interface SavedAppearancePreset {
   id: string;
@@ -48,18 +48,26 @@ export interface DeskSettings {
   eyeStyle: EyeStyle;
   material: BodyMaterial;
   bodyColor: string;
+  /** Active interactive stage prop on `character.prop` (11 official Mofli 0.4.0 props or "none") */
+  propId: DeskPropId;
+  /** Visual theme for the mechanical keyboard + mouse workstation */
+  deskTheme: DeskPropThemeId;
+  /** Uniform prop scale (0.75..1.25), forwarded to the prop's native `size` parameter */
+  propSize: number;
+  /** Keyboard visibility when `propId === "desk-workstation"` */
   showKeyboard: boolean;
+  /** Mouse visibility when `propId === "desk-workstation"` */
   showMouse: boolean;
+  /** Enable Mofli 0.4.0 native 3D articulated paws (`variants.hands = "paws"`) */
   showPaws: boolean;
-  showDeskEdge: boolean;
+  /** Show sculpted floating keycap popups on keyboard / laptop props */
   showKeyLabels: boolean;
-  floatingKeyScale: number;
   trackGaze: boolean;
   gazeStrength: number;
   scale: number;
   idleSleepSeconds: number;
   clickThrough: boolean;
-  /** Enabled Grove attachment IDs when not using a custom Studio JSON */
+  /** Enabled Grove wearable attachment IDs (excluding `character.prop`) */
   attachments: string[];
   /** Optional per-attachment parameter overrides (e.g. monocle/glasses size) */
   attachmentParams?: AttachmentParamMap;
@@ -136,7 +144,6 @@ export interface CharacterPreset {
   eyeStyle: EyeStyle;
   bodyColor: string;
   paperColor: string;
-  pawPadColor: string;
   material: BodyMaterial;
   attachments: readonly string[];
   attachmentParams?: AttachmentParamMap;

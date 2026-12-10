@@ -1,11 +1,22 @@
-import { PetRegistry, type PetConfig, type Skin } from "@mofli/core";
 import {
+  PetRegistry,
+  type Attachment,
+  type PetConfig,
+  type Skin,
+} from "@mofli/core";
+import {
+  DESK_PROP_THEMES,
   beanSkin,
   bloubSkin,
+  characterPresets,
+  defineDeskLaptop,
+  defineDeskSetup,
+  deskProps,
   doughSkin,
   grovePack,
-  monochromePresets,
+  parts,
   stoneSkin,
+  type DeskPropThemeId,
 } from "@mofli/grove";
 import {
   colorOptions,
@@ -16,6 +27,7 @@ import type {
   AttachmentParamMap,
   BaseSkinId,
   CharacterPreset,
+  DeskPropId,
   DeskSettings,
   EyeStyle,
   SavedAppearancePreset,
@@ -96,31 +108,33 @@ export const BODY_COLOR_SWATCHES: readonly { hex: string; label: string }[] = [
   })),
 ];
 
-const OFFICIAL_PRESET_STYLES: Record<
-  string,
-  { name: string; bodyColor: string; material: BodyMaterial; pawPadColor?: string }
-> = {
-  gentleman: { name: "绅士", bodyColor: "#1f2226", material: "velvet" },
-  scholar: { name: "学者", bodyColor: "#7f5539", material: "felt" },
-  artist: { name: "画家", bodyColor: "#3b76d4", material: "paper" },
-  cool: { name: "酷盖", bodyColor: "#181a1f", material: "vinyl" },
-  royal: { name: "小国王", bodyColor: "#7c4dff", material: "velvet" },
-  sprout: { name: "萌芽", bodyColor: "#45a86d", material: "fluffy" },
-  angel: { name: "光环", bodyColor: "#f1efe9", material: "ceramic", pawPadColor: "#f5b8c2" },
-  "dapper-cat": { name: "绅士猫", bodyColor: "#c96f3b", material: "fluffy" },
-  bunny: { name: "萌兔", bodyColor: "#e06da8", material: "fluffy", pawPadColor: "#ffd0dc" },
-  puppy: { name: "乖乖狗", bodyColor: "#b88655", material: "felt" },
-  wizard: { name: "小巫师", bodyColor: "#5c46c9", material: "velvet" },
-  dj: { name: "音乐家", bodyColor: "#25a898", material: "vinyl" },
-  imp: { name: "小恶魔", bodyColor: "#d94440", material: "clay" },
-  cherub: { name: "小天使", bodyColor: "#5ca4ea", material: "fluffy" },
-  pirate: { name: "小海盗", bodyColor: "#2f5d6b", material: "paper" },
-  chef: { name: "小厨师", bodyColor: "#e8b23b", material: "ceramic" },
-  baby: { name: "奶团子", bodyColor: "#efb29a", material: "clay", pawPadColor: "#f9c6cf" },
-  kitsune: { name: "小狐仙", bodyColor: "#df6236", material: "fluffy" },
+const OFFICIAL_PRESET_ZH_NAMES: Record<string, string> = {
+  gentleman: "绅士",
+  scholar: "学者",
+  artist: "画家",
+  cool: "酷盖",
+  royal: "小国王",
+  sprout: "萌芽",
+  angel: "光环",
+  "dapper-cat": "绅士猫",
+  bunny: "萌兔",
+  puppy: "乖乖狗",
+  wizard: "小巫师",
+  dj: "音乐家",
+  imp: "小恶魔",
+  cherub: "小天使",
+  pirate: "小海盗",
+  chef: "小厨师",
+  baby: "奶团子",
+  kitsune: "小狐仙",
 };
 
 const ACCESSORY_NAMES: Record<string, string> = {
+  "belly-patch": "奶油肚皮",
+  "calico-coat": "三花毛色",
+  "panda-face": "熊猫眼圈",
+  "tabby-stripes": "虎斑条纹",
+  "ombre-coat": "渐变毛色",
   hat: "礼帽",
   beret: "贝雷帽",
   crown: "小皇冠",
@@ -142,6 +156,7 @@ const ACCESSORY_NAMES: Record<string, string> = {
   "angel-wings": "小翅膀",
   headphones: "头戴耳机",
   "forehead-star": "额头星印",
+  "forehead-crescent": "额头弯月",
   "sleep-mask": "睡眠眼罩",
   headband: "运动头带",
   "square-glasses": "方框眼镜",
@@ -152,6 +167,7 @@ const ACCESSORY_NAMES: Record<string, string> = {
   "heart-glasses": "爱心眼镜",
   "eye-patch": "海盗眼罩",
   "cheek-blush": "害羞腮红",
+  "soft-blush": "柔雾腮红",
   "band-aid": "创可贴",
   whiskers: "猫咪胡须",
   mustache: "小胡子",
@@ -171,6 +187,7 @@ const ACCESSORY_NAMES: Record<string, string> = {
 
 export type AccessoryCategoryId =
   | "all"
+  | "pattern"
   | "crown"
   | "sides"
   | "eyes"
@@ -183,6 +200,7 @@ export const ACCESSORY_CATEGORIES: readonly {
   label: string;
 }[] = [
   { id: "all", label: "全部" },
+  { id: "pattern", label: "花纹" },
   { id: "crown", label: "头顶" },
   { id: "sides", label: "耳翼" },
   { id: "eyes", label: "眼镜" },
@@ -199,6 +217,7 @@ export interface ToggleableAccessory {
 }
 
 function categoryForMount(mount: string): Exclude<AccessoryCategoryId, "all"> {
+  if (mount === "body.pattern") return "pattern";
   if (mount === "head.crown") return "crown";
   if (mount === "head.sides") return "sides";
   if (mount === "head.eyes") return "eyes";
@@ -207,13 +226,98 @@ function categoryForMount(mount: string): Exclude<AccessoryCategoryId, "all"> {
   return "face";
 }
 
-export const ALL_ACCESSORIES: readonly ToggleableAccessory[] =
-  grovePack.attachments.map((entry) => ({
+/** All 53 wearable accessories from @mofli/grove@0.4.0 (excluding interactive stage props). */
+export const ALL_ACCESSORIES: readonly ToggleableAccessory[] = parts.map(
+  (entry) => ({
     id: entry.attachment.id,
     label: ACCESSORY_NAMES[entry.attachment.id] ?? entry.name,
     mount: entry.attachment.mount,
     category: categoryForMount(entry.attachment.mount),
-  }));
+  }),
+);
+
+export interface DeskPropOption {
+  id: DeskPropId;
+  label: string;
+  hint: string;
+  supportsKeycaps?: boolean;
+  supportsWorkstationParts?: boolean;
+}
+
+export const DESK_PROP_OPTIONS: readonly DeskPropOption[] = [
+  {
+    id: "desk-workstation",
+    label: "键鼠桌搭",
+    hint: "机械键盘 + 鼠标 + 立体漂浮键帽",
+    supportsKeycaps: true,
+    supportsWorkstationParts: true,
+  },
+  {
+    id: "desk-laptop",
+    label: "迷你笔电",
+    hint: "小爪藏在屏幕后敲代码，背面发光脉冲",
+    supportsKeycaps: true,
+  },
+  { id: "desk-tablet", label: "数位板", hint: "跟随鼠标挥笔涂鸦" },
+  { id: "prop-guitar", label: "木吉他", hint: "敲键扫弦，音孔荡出声波" },
+  { id: "prop-gamepad", label: "复古手柄", hint: "按方向键与 AB 键连打" },
+  { id: "prop-synth", label: "合成器", hint: "黑白琴键随敲击弹奏" },
+  { id: "prop-muyu", label: "电子木鱼", hint: "敲键积功德，木鱼咚咚响" },
+  { id: "prop-camera", label: "复古相机", hint: "敲键举起相机咔嚓抓拍" },
+  { id: "prop-book", label: "翻开的书", hint: "伴随阅读翻页点头" },
+  { id: "prop-mug", label: "热饮杯", hint: "捧着暖杯冒热气" },
+  { id: "prop-mic", label: "播客麦", hint: "桌面录音麦伴聊" },
+  { id: "none", label: "纯享桌宠", hint: "收起桌面道具，只留 3D 小爪" },
+];
+
+export const DESK_THEME_OPTIONS: readonly {
+  id: DeskPropThemeId;
+  label: string;
+  swatch: string;
+}[] = [
+  { id: "retro", label: "复古奶油", swatch: "#f4e9d6" },
+  { id: "studio", label: "极简素描", swatch: "#ffffff" },
+  { id: "midnight", label: "午夜石墨", swatch: "#2a2f36" },
+];
+
+const deskPropById = new Map<string, Attachment>(
+  deskProps.map((entry) => [entry.attachment.id, entry.attachment]),
+);
+
+const VALID_PROP_IDS = new Set<string>(DESK_PROP_OPTIONS.map((p) => p.id));
+const VALID_THEME_IDS = new Set<string>(DESK_THEME_OPTIONS.map((t) => t.id));
+
+/**
+ * Resolve the active Mofli 0.4.0 interactive stage prop attachment (`character.prop`),
+ * dynamically applying workstation theme / keyboard / mouse / floating-keycap options.
+ */
+export function resolveDeskPropAttachment(
+  settings: DeskSettings,
+): Attachment | null {
+  if (settings.propId === "none") return null;
+
+  if (settings.propId === "desk-workstation") {
+    if (!settings.showKeyboard && !settings.showMouse) return null;
+    const theme =
+      DESK_PROP_THEMES[settings.deskTheme] ?? DESK_PROP_THEMES.retro;
+    return defineDeskSetup({
+      id: "desk-workstation",
+      theme,
+      keyboard: settings.showKeyboard,
+      mouse: settings.showMouse,
+      floatingKeys: settings.showKeyLabels,
+    });
+  }
+
+  if (settings.propId === "desk-laptop") {
+    return defineDeskLaptop({
+      id: "desk-laptop",
+      floatingKeys: settings.showKeyLabels,
+    });
+  }
+
+  return deskPropById.get(settings.propId) ?? null;
+}
 
 export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
   {
@@ -226,9 +330,34 @@ export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
     eyeStyle: "solid",
     bodyColor: "#d97a43",
     paperColor: "#fffdf9",
-    pawPadColor: "#f6b2b8",
     material: "fluffy",
     attachments: ["cat-ears", "whiskers", "bell-collar"],
+  },
+  {
+    id: "tabby-cat",
+    name: "虎斑橘猫",
+    subtitle: "毛绒虎斑",
+    group: "cat",
+    skinId: "mofli-dough",
+    shape: null,
+    eyeStyle: "solid",
+    bodyColor: "#e0824a",
+    paperColor: "#fffdf9",
+    material: "fluffy",
+    attachments: ["tabby-stripes", "cat-ears", "whiskers", "bell-collar"],
+  },
+  {
+    id: "calico-cat",
+    name: "三花猫",
+    subtitle: "奶油三花",
+    group: "cat",
+    skinId: "mofli-dough",
+    shape: null,
+    eyeStyle: "solid",
+    bodyColor: "#f3ece0",
+    paperColor: "#221f1b",
+    material: "fluffy",
+    attachments: ["calico-coat", "cat-ears", "soft-blush", "bell-collar"],
   },
   {
     id: "peach-mochi",
@@ -240,9 +369,8 @@ export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
     eyeStyle: "solid",
     bodyColor: "#d8629c",
     paperColor: "#fffdfd",
-    pawPadColor: "#ffd0dc",
     material: "fluffy",
-    attachments: ["cat-ears", "cheek-blush", "bell-collar"],
+    attachments: ["belly-patch", "cat-ears", "soft-blush", "bell-collar"],
   },
   {
     id: "ink-cat",
@@ -254,7 +382,6 @@ export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
     eyeStyle: "solid",
     bodyColor: "#242629",
     paperColor: "#f9f9f6",
-    pawPadColor: "#e898a6",
     material: "fluffy",
     attachments: ["cat-ears", "whiskers", "bell-collar"],
   },
@@ -268,9 +395,8 @@ export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
     eyeStyle: "solid",
     bodyColor: "#b89674",
     paperColor: "#fffdf8",
-    pawPadColor: "#f2aeb6",
     material: "velvet",
-    attachments: ["cat-ears", "whiskers", "cheek-blush"],
+    attachments: ["belly-patch", "cat-ears", "whiskers", "soft-blush"],
   },
   {
     id: "matcha-cat",
@@ -282,23 +408,21 @@ export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
     eyeStyle: "solid",
     bodyColor: "#489b6b",
     paperColor: "#fbfffb",
-    pawPadColor: "#f4b8c0",
     material: "felt",
     attachments: ["cat-ears", "sprout", "whiskers"],
   },
   {
-    id: "berry-dj",
-    name: "蓝莓猫",
-    subtitle: "软陶绒球",
+    id: "panda-cat",
+    name: "滚滚熊猫",
+    subtitle: "毛绒国宝",
     group: "cat",
-    skinId: "mofli-bean",
+    skinId: "mofli-dough",
     shape: null,
     eyeStyle: "solid",
-    bodyColor: "#467dd4",
-    paperColor: "#f9fbff",
-    pawPadColor: "#f4b5c4",
-    material: "clay",
-    attachments: ["cat-ears", "round-glasses", "whiskers"],
+    bodyColor: "#f2efe8",
+    paperColor: "#221f1b",
+    material: "fluffy",
+    attachments: ["panda-face", "bear-ears", "leaf-whistle"],
   },
 ];
 
@@ -318,12 +442,13 @@ function defaultEyeStyleForSkin(skinId: BaseSkinId): EyeStyle {
   return skinId === "mofli-stone" ? "socket" : "solid";
 }
 
+/** All 18 official curated multi-color & multi-material presets directly from @mofli/grove@0.4.0. */
 export const MOFLI_OFFICIAL_PRESETS: readonly CharacterPreset[] =
-  monochromePresets.map((preset) => {
+  characterPresets.map((preset) => {
     const skinId = normalizeBaseSkinId(preset.skinId);
-    const curated = OFFICIAL_PRESET_STYLES[preset.id];
-    const material: BodyMaterial = curated?.material ?? "velvet";
-    const bodyColor = curated?.bodyColor ?? "#20231f";
+    const material: BodyMaterial =
+      (preset.variants?.material as BodyMaterial | undefined) ?? "velvet";
+    const bodyColor = preset.colors?.body ?? "#20231f";
     const matLabel =
       MATERIAL_OPTIONS.find((m) => m.id === material)?.label ?? "哑光";
     const params: AttachmentParamMap = {};
@@ -334,7 +459,7 @@ export const MOFLI_OFFICIAL_PRESETS: readonly CharacterPreset[] =
     }
     return {
       id: `mofli-${preset.id}`,
-      name: curated?.name ?? preset.name,
+      name: OFFICIAL_PRESET_ZH_NAMES[preset.id] ?? preset.name,
       subtitle: matLabel,
       group: "mofli",
       skinId,
@@ -342,7 +467,6 @@ export const MOFLI_OFFICIAL_PRESETS: readonly CharacterPreset[] =
       eyeStyle: defaultEyeStyleForSkin(skinId),
       bodyColor,
       paperColor: "#fffdf9",
-      pawPadColor: curated?.pawPadColor ?? "#f2aeb6",
       material,
       attachments: preset.attachments.map((a) => a.type),
       attachmentParams: Object.keys(params).length > 0 ? params : undefined,
@@ -361,12 +485,13 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   eyeStyle: "solid",
   material: "fluffy",
   bodyColor: "#d97a43",
+  propId: "desk-workstation",
+  deskTheme: "retro",
+  propSize: 1.0,
   showKeyboard: true,
   showMouse: true,
   showPaws: true,
-  showDeskEdge: true,
   showKeyLabels: true,
-  floatingKeyScale: 1,
   trackGaze: true,
   gazeStrength: 0.78,
   scale: 1,
@@ -388,10 +513,6 @@ export function findPreset(id: string): CharacterPreset | undefined {
   return ALL_BUILTIN_PRESETS.find((p) => p.id === id);
 }
 
-export function pawPadColorForPreset(id: string): string {
-  return findPreset(id)?.pawPadColor ?? "#f4b0b8";
-}
-
 function baseSkinFor(skinId: BaseSkinId): Skin {
   if (skinId === "mofli-bean") return structuredClone(beanSkin);
   if (skinId === "mofli-stone") return structuredClone(stoneSkin);
@@ -410,20 +531,17 @@ function paperColorForBody(hex: string, fallback = "#fffdf9"): string {
   return lum > 0.72 ? "#221f1b" : fallback;
 }
 
-/** Deduplicate attachments so at most one attachment occupies each exclusive mount. */
+const wearableMountById = new Map(
+  parts.map((entry) => [entry.attachment.id, entry.attachment.mount]),
+);
+
+/** Deduplicate wearable accessories so at most one occupies each exclusive mount. */
 export function resolveExclusiveAttachments(ids: readonly string[]): string[] {
-  const mountById = new Map(
-    grovePack.attachments.map((entry) => [
-      entry.attachment.id,
-      entry.attachment.mount,
-    ]),
-  );
   const usedMounts = new Set<string>();
   const kept: string[] = [];
-  // Iterate from end so the most recently toggled accessory on a mount wins
   for (let i = ids.length - 1; i >= 0; i--) {
     const id = ids[i]!;
-    const mount = mountById.get(id);
+    const mount = wearableMountById.get(id);
     if (!mount || usedMounts.has(mount)) continue;
     usedMounts.add(mount);
     kept.unshift(id);
@@ -433,8 +551,14 @@ export function resolveExclusiveAttachments(ids: readonly string[]): string[] {
 
 export function buildPetConfig(settings: DeskSettings): PetConfig {
   if (settings.customConfig) {
-    return structuredClone(settings.customConfig);
+    const cloned = structuredClone(settings.customConfig);
+    cloned.skin.variants = {
+      ...(cloned.skin.variants ?? {}),
+      hands: settings.showPaws ? "paws" : "none",
+    };
+    return cloned;
   }
+
   const skinId = normalizeBaseSkinId(settings.skinId);
   const preset = findPreset(settings.presetId);
   const base = baseSkinFor(skinId);
@@ -462,6 +586,7 @@ export function buildPetConfig(settings: DeskSettings): PetConfig {
       ...(base.variants ?? {}),
       eyes: settings.eyeStyle ?? defaultEyeStyleForSkin(skinId),
       material: settings.material,
+      hands: settings.showPaws ? "paws" : "none",
     },
     rigConfig,
   };
@@ -616,6 +741,19 @@ export function loadSettings(): DeskSettings {
       parsed.eyeStyle === "socket" || parsed.eyeStyle === "solid"
         ? parsed.eyeStyle
         : matchedPreset?.eyeStyle ?? defaultEyeStyleForSkin(skinId);
+    const propId: DeskPropId =
+      typeof parsed.propId === "string" && VALID_PROP_IDS.has(parsed.propId)
+        ? (parsed.propId as DeskPropId)
+        : DEFAULT_SETTINGS.propId;
+    const deskTheme: DeskPropThemeId =
+      typeof parsed.deskTheme === "string" &&
+      VALID_THEME_IDS.has(parsed.deskTheme)
+        ? (parsed.deskTheme as DeskPropThemeId)
+        : DEFAULT_SETTINGS.deskTheme;
+    const propSize =
+      typeof parsed.propSize === "number" && Number.isFinite(parsed.propSize)
+        ? Math.max(0.75, Math.min(1.25, parsed.propSize))
+        : DEFAULT_SETTINGS.propSize;
 
     return {
       ...structuredClone(DEFAULT_SETTINGS),
@@ -623,6 +761,9 @@ export function loadSettings(): DeskSettings {
       skinId,
       shape: typeof parsed.shape === "number" ? parsed.shape : null,
       eyeStyle,
+      propId,
+      deskTheme,
+      propSize,
       // Always start unlocked so the user can never get locked out on launch
       clickThrough: false,
       attachments: Array.isArray(parsed.attachments)
