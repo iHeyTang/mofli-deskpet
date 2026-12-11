@@ -3,14 +3,19 @@ mod input;
 use input::PermissionStatus;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    WindowEvent, Wry,
 };
+
+struct TrayUpdateMenuState {
+    check_update_item: Mutex<Option<MenuItem<Wry>>>,
+}
 
 static SETTINGS_CREATING: AtomicBool = AtomicBool::new(false);
 
@@ -31,6 +36,8 @@ const SETTINGS_WINDOW_H: f64 = 620.0;
 struct AppMeta {
     version: String,
     updater_configured: bool,
+    platform: &'static str,
+    arch: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,7 +71,113 @@ fn get_app_meta(app: AppHandle) -> AppMeta {
     AppMeta {
         version: app.package_info().version.to_string(),
         updater_configured: has_updater_pubkey(&app),
+        platform: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
     }
+}
+
+#[tauri::command]
+async fn fetch_update_json(url: String) -> Result<String, String> {
+    let trimmed = url.trim();
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "https://mofli.superun.yun/latest.json",
+        "https://data.jsdelivr.com/v1/packages/gh/iHeyTang/mofli-deskpet",
+        "https://api.github.com/repos/iHeyTang/mofli-deskpet/",
+    ];
+    if !ALLOWED_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return Err("不允许的更新检测地址".to_string());
+    }
+
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(7))
+        .user_agent(concat!("Mofli-Deskpet/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("初始化网络请求失败: {e}"))?;
+
+    let resp = client
+        .get(trimmed)
+        .header("Accept", "application/json, application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("网络请求失败: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+
+    // Guard against SPA HTML fallback pages (e.g. 200 text/html for missing JSON routes)
+    let trimmed_body = text.trim_start();
+    if content_type.contains("text/html") || trimmed_body.starts_with('<') {
+        return Err("返回内容不是 JSON".to_string());
+    }
+    Ok(text)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn set_tray_update_label(app: AppHandle, label: Option<String>) -> Result<(), String> {
+    if let Some(state) = app.try_state::<TrayUpdateMenuState>() {
+        if let Ok(guard) = state.check_update_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let text = label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("检查更新...");
+                item.set_text(text).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -365,6 +478,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         MenuItem::with_id(app, "reset-position", "重置桌宠到右下角", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let check_update = MenuItem::with_id(app, "check-update", "检查更新...", true, None::<&str>)?;
+    if let Some(state) = app.try_state::<TrayUpdateMenuState>() {
+        if let Ok(mut guard) = state.check_update_item.lock() {
+            *guard = Some(check_update.clone());
+        }
+    }
     let quit = MenuItem::with_id(app, "quit", "退出 Mofli 桌宠", true, None::<&str>)?;
 
     let menu = Menu::with_items(
@@ -458,9 +576,15 @@ pub fn run() {
     }
 
     builder
+        .manage(TrayUpdateMenuState {
+            check_update_item: Mutex::new(None),
+        })
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             get_app_meta,
+            fetch_update_json,
+            open_external_url,
+            set_tray_update_label,
             get_input_permission,
             request_input_permission,
             open_input_settings,

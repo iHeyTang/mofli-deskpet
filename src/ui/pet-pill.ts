@@ -21,24 +21,32 @@ export interface PetPillCallbacks {
   onSleepToggle(): void;
   onToggleClickThrough(): void;
   onSimulateKeyBurst(): void;
+  onOpenUpdate(): void;
+  onDismissUpdate(version: string): void;
 }
 
 /**
- * Lightweight centered hover pill and subtle toast for the pocket desktop pet window.
- * Settings itself now lives in a dedicated standalone Workshop window.
+ * Lightweight centered hover pill, subtle update badge, and toast for the pocket desktop pet window.
+ * Settings itself lives in a dedicated standalone Workshop window.
  */
 export class PetHoverPill {
   readonly root: HTMLDivElement;
+  private settingsBtn: HTMLButtonElement;
   private sleepBtn: HTMLButtonElement;
   private lockBtn: HTMLButtonElement;
+  private updateBadge: HTMLDivElement;
+  private updateBadgeText: HTMLSpanElement;
   private statusToast: HTMLDivElement;
   private toastTimer: number | null = null;
+  private availableVersion: string | null = null;
+  private callbacks: PetPillCallbacks;
 
   constructor(
     parent: HTMLElement,
     isTauri: boolean,
     callbacks: PetPillCallbacks,
   ) {
+    this.callbacks = callbacks;
     this.root = document.createElement("div");
     this.root.className = "desk-ui-root";
     this.root.setAttribute("data-ui-interactive", "true");
@@ -47,7 +55,7 @@ export class PetHoverPill {
     pill.className = "hover-pill";
     pill.setAttribute("data-ui-interactive", "true");
 
-    const settingsBtn = this.makeBtn("settings", "设置", () =>
+    this.settingsBtn = this.makeBtn("settings", "设置", () =>
       callbacks.onOpenSettings(),
     );
     this.sleepBtn = this.makeBtn("moon", "打盹", () =>
@@ -57,7 +65,7 @@ export class PetHoverPill {
       callbacks.onToggleClickThrough(),
     );
 
-    pill.append(settingsBtn, this.sleepBtn);
+    pill.append(this.settingsBtn, this.sleepBtn);
     if (isTauri) {
       pill.append(this.lockBtn);
     } else {
@@ -66,11 +74,43 @@ export class PetHoverPill {
       );
     }
 
+    // Subtle clickable update badge at bottom edge when a new release is detected automatically
+    this.updateBadge = document.createElement("div");
+    this.updateBadge.className = "pet-update-badge";
+    this.updateBadge.setAttribute("data-ui-interactive", "true");
+    this.updateBadge.hidden = true;
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "pet-update-open";
+    const dot = document.createElement("span");
+    dot.className = "pet-update-dot";
+    this.updateBadgeText = document.createElement("span");
+    openBtn.append(dot, this.updateBadgeText);
+    openBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.callbacks.onOpenUpdate();
+    });
+
+    const dismissBtn = document.createElement("button");
+    dismissBtn.type = "button";
+    dismissBtn.className = "pet-update-dismiss";
+    dismissBtn.title = "暂不提醒此版本";
+    dismissBtn.textContent = "×";
+    dismissBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const ver = this.availableVersion;
+      this.setAvailableUpdate(null);
+      if (ver) this.callbacks.onDismissUpdate(ver);
+    });
+
+    this.updateBadge.append(openBtn, dismissBtn);
+
     this.statusToast = document.createElement("div");
     this.statusToast.className = "status-toast";
     this.statusToast.hidden = true;
 
-    this.root.append(pill, this.statusToast);
+    this.root.append(pill, this.updateBadge, this.statusToast);
     parent.append(this.root);
   }
 
@@ -113,6 +153,18 @@ export class PetHoverPill {
       enabled ? "lock" : "unlock",
       enabled ? "已穿透" : "穿透",
     );
+  }
+
+  setAvailableUpdate(version: string | null, mode: "auto" | "manual" = "manual") {
+    this.availableVersion = version;
+    this.settingsBtn.classList.toggle("has-update", Boolean(version));
+    if (!version) {
+      this.updateBadge.hidden = true;
+      return;
+    }
+    this.updateBadgeText.textContent =
+      mode === "auto" ? `新版本 v${version} · 更新` : `新版本 v${version} · 下载`;
+    this.updateBadge.hidden = false;
   }
 
   showToast(message: string) {

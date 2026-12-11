@@ -196,6 +196,93 @@ body.browser-preview .hover-pill {
   color: var(--fern);
 }
 
+.pill-btn.has-update {
+  position: relative;
+}
+
+.pill-btn.has-update::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  right: 0px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--fern);
+  box-shadow: 0 0 0 2px rgba(47, 102, 73, 0.25);
+}
+
+.pet-update-badge {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  width: max-content;
+  margin: 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 253, 249, 0.94);
+  border: 1px solid rgba(47, 102, 73, 0.28);
+  box-shadow:
+    0 4px 14px rgba(24, 20, 14, 0.14),
+    0 1px 2px rgba(24, 20, 14, 0.06);
+  pointer-events: auto;
+  z-index: 12;
+  animation: panel-enter 180ms ease-out;
+}
+
+.pet-update-badge[hidden] {
+  display: none;
+}
+
+.pet-update-open {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--fern);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  padding: 1px 2px;
+}
+
+.pet-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fern);
+  box-shadow: 0 0 0 2.5px rgba(47, 102, 73, 0.22);
+  flex-shrink: 0;
+}
+
+.pet-update-dismiss {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pet-update-dismiss:hover {
+  background: rgba(34, 31, 27, 0.08);
+  color: var(--ink);
+}
+
 .status-toast {
   position: absolute;
   left: 50%;
@@ -1664,16 +1751,136 @@ body.browser-preview .hover-pill {
   min-width: 0;
 }
 
+.update-version-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
 .update-version {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
 }
 
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.update-pill.auto {
+  background: var(--fern-soft);
+  color: var(--fern);
+}
+
+.update-pill.manual {
+  background: #fcece1;
+  color: #b5541e;
+}
+
+.update-pill.ok {
+  background: rgba(47, 102, 73, 0.1);
+  color: var(--fern);
+}
+
 .update-sub {
   font-size: 11px;
   color: var(--ink-muted);
-  margin-top: 1.5px;
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.update-asset-hint {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: rgba(34, 31, 27, 0.04);
+  border-radius: 8px;
+  padding: 4px 8px;
+  word-break: break-all;
+}
+
+.update-notes {
+  font-size: 11px;
+  color: var(--ink);
+  line-height: 1.55;
+  white-space: pre-line;
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(47, 102, 73, 0.14);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--fern);
+  transition: width 160ms ease;
+}
+
+.update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.update-footer-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(34, 31, 27, 0.06);
+}
+
+.update-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  transition: color 120ms ease;
+}
+
+.update-link-btn:hover {
+  color: var(--fern);
+}
+
+.top-tab-btn.has-update {
+  position: relative;
+}
+
+.top-tab-btn.has-update::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d97a43;
 }
 
 .workshop-toast {

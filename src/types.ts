@@ -67,6 +67,8 @@ export interface DeskSettings {
   scale: number;
   idleSleepSeconds: number;
   clickThrough: boolean;
+  /** Automatically check for app updates on startup and periodically */
+  autoCheckUpdates: boolean;
   /** Enabled Grove wearable attachment IDs (excluding `character.prop`) */
   attachments: string[];
   /** Optional per-attachment parameter overrides (e.g. monocle/glasses size) */
@@ -123,16 +125,32 @@ export interface InputPermissionStatus {
 export interface AppMetaInfo {
   version: string;
   updaterConfigured: boolean;
+  platform?: "macos" | "windows" | "linux" | "web";
+  arch?: string;
 }
 
 export type UpdateState =
   | { kind: "idle" }
   | { kind: "checking" }
-  | { kind: "up-to-date" }
-  | { kind: "unconfigured" }
-  | { kind: "available"; version: string; body?: string }
-  | { kind: "downloading"; progress: number }
-  | { kind: "error"; message: string };
+  | { kind: "up-to-date"; checkedAt?: number }
+  | {
+      kind: "available";
+      version: string;
+      mode: "auto" | "manual";
+      body?: string;
+      releaseUrl: string;
+      downloadUrl: string;
+      websiteUrl: string;
+      assetName?: string;
+      fallbackReason?: string;
+    }
+  | { kind: "downloading"; version: string; progress: number }
+  | {
+      kind: "error";
+      message: string;
+      fallbackUrl: string;
+      websiteUrl: string;
+    };
 
 export interface CharacterPreset {
   id: string;

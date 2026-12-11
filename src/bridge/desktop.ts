@@ -4,6 +4,11 @@ import type {
   GlobalInputEvent,
   InputPermissionStatus,
 } from "../types.js";
+import {
+  buildReleaseTagUrl,
+  fetchLatestUpdateChinaFirst,
+  OFFICIAL_DOWNLOAD_PAGE_URL,
+} from "./updater.js";
 
 export type TrayAction =
   | "toggle-settings"
@@ -34,8 +39,14 @@ export interface SettingsShowEvent {
 
 export interface PendingUpdate {
   version: string;
+  mode: "auto" | "manual";
   body?: string;
-  install(onProgress?: (percent: number) => void): Promise<void>;
+  releaseUrl: string;
+  downloadUrl: string;
+  websiteUrl: string;
+  assetName?: string;
+  fallbackReason?: string;
+  install?(onProgress?: (percent: number) => void): Promise<void>;
 }
 
 export interface DesktopBridge {
@@ -50,7 +61,9 @@ export interface DesktopBridge {
   onSettingsShown(cb: (payload: SettingsShowEvent) => void): () => void;
   onSettingsHidden(cb: () => void): () => void;
   getAppMeta(): Promise<AppMetaInfo>;
-  checkForUpdate(): Promise<PendingUpdate | null>;
+  checkForUpdate(meta?: AppMetaInfo): Promise<PendingUpdate | null>;
+  openExternalUrl(url: string): Promise<void>;
+  setTrayUpdateLabel(label: string | null): Promise<void>;
   getPermission(): Promise<InputPermissionStatus>;
   requestPermission(): Promise<InputPermissionStatus>;
   openInputSettings(): Promise<void>;
@@ -169,37 +182,74 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       async getAppMeta() {
         return invoke<AppMetaInfo>("get_app_meta");
       },
-      async checkForUpdate() {
-        const [{ check }, { relaunch }] = await Promise.all([
-          import("@tauri-apps/plugin-updater"),
-          import("@tauri-apps/plugin-process"),
-        ]);
-        const update = await check();
-        if (!update) return null;
+      async checkForUpdate(providedMeta) {
+        const meta = providedMeta ?? (await invoke<AppMetaInfo>("get_app_meta"));
+        let fallbackReason: string | undefined;
+
+        if (meta.updaterConfigured) {
+          try {
+            const [{ check }, { relaunch }] = await Promise.all([
+              import("@tauri-apps/plugin-updater"),
+              import("@tauri-apps/plugin-process"),
+            ]);
+            const update = await check();
+            if (update) {
+              const releaseUrl = buildReleaseTagUrl(update.version);
+              return {
+                version: update.version,
+                mode: "auto",
+                body: update.body ?? undefined,
+                releaseUrl,
+                downloadUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+                websiteUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+                async install(onProgress) {
+                  let total = 0;
+                  let downloaded = 0;
+                  await update.downloadAndInstall((event) => {
+                    if (event.event === "Started") {
+                      total = event.data.contentLength ?? 0;
+                      onProgress?.(0);
+                    } else if (event.event === "Progress") {
+                      downloaded += event.data.chunkLength;
+                      if (total > 0) {
+                        onProgress?.(
+                          Math.min(100, Math.round((downloaded / total) * 100)),
+                        );
+                      }
+                    } else if (event.event === "Finished") {
+                      onProgress?.(100);
+                    }
+                  });
+                  await relaunch();
+                },
+              };
+            }
+            return null;
+          } catch (err) {
+            fallbackReason =
+              err instanceof Error
+                ? `自动更新通道暂不可用，已切换为官网手动下载（${err.message}）`
+                : "自动更新通道暂不可用，已切换为官网手动下载";
+          }
+        } else {
+          fallbackReason = "当前版本暂不支持应用内自动安装，请前往官网手动下载最新版";
+        }
+
+        const nativeFetch = (url: string) =>
+          invoke<string>("fetch_update_json", { url });
+        const manual = await fetchLatestUpdateChinaFirst(meta, nativeFetch);
+        if (!manual) return null;
         return {
-          version: update.version,
-          body: update.body ?? undefined,
-          async install(onProgress) {
-            let total = 0;
-            let downloaded = 0;
-            await update.downloadAndInstall((event) => {
-              if (event.event === "Started") {
-                total = event.data.contentLength ?? 0;
-                onProgress?.(0);
-              } else if (event.event === "Progress") {
-                downloaded += event.data.chunkLength;
-                if (total > 0) {
-                  onProgress?.(
-                    Math.min(100, Math.round((downloaded / total) * 100)),
-                  );
-                }
-              } else if (event.event === "Finished") {
-                onProgress?.(100);
-              }
-            });
-            await relaunch();
-          },
+          ...manual,
+          mode: "manual",
+          fallbackReason,
         };
+      },
+      async openExternalUrl(url) {
+        await invoke("open_external_url", { url });
+      },
+      async setTrayUpdateLabel(label) {
+        await invoke("set_tray_update_label", { label });
       },
       async getPermission() {
         return invoke<InputPermissionStatus>("get_input_permission");
@@ -347,11 +397,32 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       return () => {};
     },
     async getAppMeta() {
-      return { version: "0.2.0", updaterConfigured: false };
+      return {
+        version: "0.2.0",
+        updaterConfigured: false,
+        platform: "web",
+        arch: "web",
+      };
     },
-    async checkForUpdate() {
-      return null;
+    async checkForUpdate(providedMeta) {
+      const meta = providedMeta ?? {
+        version: "0.2.0",
+        updaterConfigured: false,
+        platform: "web" as const,
+        arch: "web",
+      };
+      const manual = await fetchLatestUpdateChinaFirst(meta);
+      if (!manual) return null;
+      return {
+        ...manual,
+        mode: "manual",
+        fallbackReason: "浏览器预览模式不支持自动安装，请前往官网手动下载最新版",
+      };
     },
+    async openExternalUrl(url) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    },
+    async setTrayUpdateLabel() {},
     async getPermission() {
       return {
         platform: "web",

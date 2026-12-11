@@ -497,6 +497,7 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   scale: 1,
   idleSleepSeconds: 60,
   clickThrough: false,
+  autoCheckUpdates: true,
   attachments: ["cat-ears", "whiskers", "bell-collar"],
   attachmentParams: {},
   customConfig: null,
@@ -766,6 +767,10 @@ export function loadSettings(): DeskSettings {
       propSize,
       // Always start unlocked so the user can never get locked out on launch
       clickThrough: false,
+      autoCheckUpdates:
+        typeof parsed.autoCheckUpdates === "boolean"
+          ? parsed.autoCheckUpdates
+          : DEFAULT_SETTINGS.autoCheckUpdates,
       attachments: Array.isArray(parsed.attachments)
         ? resolveExclusiveAttachments(
             parsed.attachments.filter((v): v is string => typeof v === "string"),

@@ -23,6 +23,10 @@ import {
   getPresetThumbnailSvg,
   getPropThumbnailSvg,
 } from "../pet/thumbnails.js";
+import {
+  GITHUB_RELEASES_URL,
+  OFFICIAL_DOWNLOAD_PAGE_URL,
+} from "../bridge/updater.js";
 import type {
   AppMetaInfo,
   CharacterPreset,
@@ -45,6 +49,8 @@ export interface WorkshopCallbacks {
   onDemoPrivacy(): void;
   onCheckUpdate(): void;
   onInstallUpdate(): void;
+  onOpenDownloadPage(url: string): void;
+  onSkipUpdateVersion(version: string): void;
   onPetDemo(): void;
   onResetPosition(): void;
   onClose(): void;
@@ -67,6 +73,7 @@ const ICONS = {
   sparkles: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l1.2 3.3L12.5 6.5 9.2 7.7 8 11 6.8 7.7 3.5 6.5l3.3-1.2L8 2Z"/><path d="M12.6 10.6l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6.6-1.4Z"/></svg>`,
   reset: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2"/><path d="M3 3v3.2h3.2"/></svg>`,
   power: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4v4.8"/><path d="M4.6 4.4a5.2 5.2 0 1 0 6.8 0"/></svg>`,
+  refresh: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.4"/><path d="M13.2 2.8v2.8h-2.8"/></svg>`,
   check: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 8.3 6.5 11.4 12.6 5.1"/></svg>`,
 } as const;
 
@@ -381,6 +388,10 @@ export class DeskWorkshopUI {
 
   setUpdateState(state: UpdateState) {
     this.updateState = state;
+    const prefsBtn = this.tabButtons.get("prefs");
+    if (prefsBtn) {
+      prefsBtn.classList.toggle("has-update", state.kind === "available");
+    }
     this.renderUpdateBox();
   }
 
@@ -1272,10 +1283,18 @@ export class DeskWorkshopUI {
     sizeCard.append(scalePresets);
     panel.append(sizeCard);
 
-    // Card 2: Autostart + Gaze + Auto Sleep
+    // Card 2: Autostart + Auto Update Check + Gaze + Auto Sleep
     const gazeCard = document.createElement("div");
     gazeCard.className = "group-card";
     gazeCard.append(this.buildAutostartRow());
+    gazeCard.append(
+      this.makeSwitchRow(
+        "refresh",
+        "启动时自动检测更新",
+        "发现新版自动提醒，不支持自动安装时引导手动下载",
+        "autoCheckUpdates",
+      ),
+    );
     gazeCard.append(
       this.makeSwitchRow(
         "eye",
@@ -1383,7 +1402,8 @@ export class DeskWorkshopUI {
       | "showMouse"
       | "showPaws"
       | "showKeyLabels"
-      | "trackGaze",
+      | "trackGaze"
+      | "autoCheckUpdates",
   ): HTMLLabelElement {
     const row = document.createElement("label");
     row.className = "switch-row";
@@ -1507,7 +1527,8 @@ export class DeskWorkshopUI {
           | "showMouse"
           | "showPaws"
           | "showKeyLabels"
-          | "trackGaze";
+          | "trackGaze"
+          | "autoCheckUpdates";
         input.checked = Boolean(this.settings[key]);
       });
 
@@ -1751,46 +1772,63 @@ export class DeskWorkshopUI {
     if (!this.updateBox) return;
     this.updateBox.innerHTML = "";
 
+    const st = this.updateState;
     const row = document.createElement("div");
     row.className = "update-row";
 
     const info = document.createElement("div");
     info.className = "update-info";
+
+    const verLine = document.createElement("div");
+    verLine.className = "update-version-line";
     const ver = document.createElement("span");
     ver.className = "update-version";
     ver.textContent = `Mofli Deskpet v${this.appMeta.version}`;
+    verLine.append(ver);
+
+    if (st.kind === "available") {
+      const badge = document.createElement("span");
+      badge.className = `update-pill ${st.mode === "auto" ? "auto" : "manual"}`;
+      badge.textContent = `新版本 v${st.version}`;
+      verLine.append(badge);
+    } else if (st.kind === "up-to-date") {
+      const badge = document.createElement("span");
+      badge.className = "update-pill ok";
+      badge.textContent = "已是最新";
+      verLine.append(badge);
+    }
 
     const sub = document.createElement("span");
     sub.className = "update-sub";
 
-    const st = this.updateState;
-    if (st.kind === "checking") sub.textContent = "正在检查新版本...";
-    else if (st.kind === "up-to-date") sub.textContent = "当前已是最新版本";
-    else if (st.kind === "unconfigured")
-      sub.textContent = "尚未配置更新公钥（发布后自动启用）";
-    else if (st.kind === "available")
-      sub.textContent = `发现新版本 v${st.version}`;
-    else if (st.kind === "downloading")
-      sub.textContent = `正在下载更新 ${st.progress}%...`;
-    else if (st.kind === "error") sub.textContent = st.message;
-    else
+    if (st.kind === "checking") {
+      sub.textContent = "正在自动检测最新版本...";
+    } else if (st.kind === "up-to-date") {
       sub.textContent = this.appMeta.updaterConfigured
-        ? "支持自动检测与签名更新"
-        : "当前版本未启用在线签名更新";
+        ? "当前已是最新版本（支持自动检测与一键更新）"
+        : "当前已是最新版本（有新版时将提示手动下载）";
+    } else if (st.kind === "available") {
+      if (st.mode === "auto") {
+        sub.textContent = `发现新版本 v${st.version}，支持应用内自动下载并重启安装`;
+      } else {
+        sub.textContent =
+          st.fallbackReason ||
+          `发现新版本 v${st.version}（当前版本暂不支持自动安装，请打开页面手动下载）`;
+      }
+    } else if (st.kind === "downloading") {
+      sub.textContent = `正在下载 v${st.version} 更新包 ${st.progress}%...`;
+    } else if (st.kind === "error") {
+      sub.textContent = st.message;
+    } else {
+      sub.textContent = this.appMeta.updaterConfigured
+        ? "支持自动检测更新与一键安装（失败时自动降级手动下载）"
+        : "支持自动检测新版本，发现新版可一键打开下载页手动更新";
+    }
 
-    info.append(ver, sub);
+    info.append(verLine, sub);
     row.append(info);
 
-    if (st.kind === "available") {
-      const installBtn = document.createElement("button");
-      installBtn.type = "button";
-      installBtn.className = "action-btn primary compact";
-      installBtn.textContent = "立即更新";
-      installBtn.addEventListener("click", () =>
-        this.callbacks.onInstallUpdate(),
-      );
-      row.append(installBtn);
-    } else if (st.kind !== "downloading") {
+    if (st.kind === "idle" || st.kind === "up-to-date" || st.kind === "checking") {
       const checkBtn = document.createElement("button");
       checkBtn.type = "button";
       checkBtn.className = "action-btn subtle compact";
@@ -1801,5 +1839,131 @@ export class DeskWorkshopUI {
     }
 
     this.updateBox.append(row);
+
+    // Downloading progress bar
+    if (st.kind === "downloading") {
+      const bar = document.createElement("div");
+      bar.className = "update-progress-track";
+      const fill = document.createElement("div");
+      fill.className = "update-progress-fill";
+      fill.style.width = `${Math.max(4, Math.min(100, st.progress))}%`;
+      bar.append(fill);
+      this.updateBox.append(bar);
+    }
+
+    // Available release details & action buttons
+    if (st.kind === "available") {
+      if (st.assetName && st.mode === "manual") {
+        const assetHint = document.createElement("div");
+        assetHint.className = "update-asset-hint";
+        assetHint.textContent = `推荐安装包：${st.assetName}`;
+        this.updateBox.append(assetHint);
+      }
+
+      if (st.body) {
+        const notes = document.createElement("div");
+        notes.className = "update-notes";
+        notes.textContent = st.body;
+        this.updateBox.append(notes);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "update-actions";
+
+      if (st.mode === "auto") {
+        const installBtn = document.createElement("button");
+        installBtn.type = "button";
+        installBtn.className = "action-btn primary compact";
+        installBtn.textContent = "立即自动更新";
+        installBtn.addEventListener("click", () =>
+          this.callbacks.onInstallUpdate(),
+        );
+        const manualBtn = document.createElement("button");
+        manualBtn.type = "button";
+        manualBtn.className = "action-btn subtle compact";
+        manualBtn.textContent = "官网手动下载";
+        manualBtn.addEventListener("click", () =>
+          this.callbacks.onOpenDownloadPage(st.downloadUrl),
+        );
+        actions.append(installBtn, manualBtn);
+      } else {
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "action-btn primary compact";
+        dlBtn.textContent = "前往官网下载最新版";
+        dlBtn.addEventListener("click", () =>
+          this.callbacks.onOpenDownloadPage(st.downloadUrl),
+        );
+        const ghBtn = document.createElement("button");
+        ghBtn.type = "button";
+        ghBtn.className = "action-btn subtle compact";
+        ghBtn.textContent = "GitHub 备用";
+        ghBtn.addEventListener("click", () =>
+          this.callbacks.onOpenDownloadPage(st.releaseUrl),
+        );
+        actions.append(dlBtn, ghBtn);
+      }
+
+      const skipBtn = document.createElement("button");
+      skipBtn.type = "button";
+      skipBtn.className = "update-link-btn";
+      skipBtn.textContent = "忽略此版本";
+      skipBtn.addEventListener("click", () =>
+        this.callbacks.onSkipUpdateVersion(st.version),
+      );
+      actions.append(skipBtn);
+
+      this.updateBox.append(actions);
+    } else if (st.kind === "error") {
+      const actions = document.createElement("div");
+      actions.className = "update-actions";
+
+      const fallbackBtn = document.createElement("button");
+      fallbackBtn.type = "button";
+      fallbackBtn.className = "action-btn primary compact";
+      fallbackBtn.textContent = "前往官网下载";
+      fallbackBtn.addEventListener("click", () =>
+        this.callbacks.onOpenDownloadPage(st.fallbackUrl),
+      );
+
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "action-btn subtle compact";
+      retryBtn.textContent = "重试检查";
+      retryBtn.addEventListener("click", () => this.callbacks.onCheckUpdate());
+
+      const ghBtn = document.createElement("button");
+      ghBtn.type = "button";
+      ghBtn.className = "update-link-btn";
+      ghBtn.textContent = "GitHub 发行页";
+      ghBtn.addEventListener("click", () =>
+        this.callbacks.onOpenDownloadPage(GITHUB_RELEASES_URL),
+      );
+
+      actions.append(fallbackBtn, retryBtn, ghBtn);
+      this.updateBox.append(actions);
+    } else if (st.kind === "idle" || st.kind === "up-to-date") {
+      const links = document.createElement("div");
+      links.className = "update-footer-links";
+
+      const webBtn = document.createElement("button");
+      webBtn.type = "button";
+      webBtn.className = "update-link-btn";
+      webBtn.textContent = "官网 mofli.superun.yun";
+      webBtn.addEventListener("click", () =>
+        this.callbacks.onOpenDownloadPage(OFFICIAL_DOWNLOAD_PAGE_URL),
+      );
+
+      const relBtn = document.createElement("button");
+      relBtn.type = "button";
+      relBtn.className = "update-link-btn";
+      relBtn.textContent = "GitHub 备用";
+      relBtn.addEventListener("click", () =>
+        this.callbacks.onOpenDownloadPage(GITHUB_RELEASES_URL),
+      );
+
+      links.append(webBtn, relBtn);
+      this.updateBox.append(links);
+    }
   }
 }

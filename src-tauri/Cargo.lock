@@ -2143,6 +2143,8 @@ dependencies = [
 name = "mofli-deskpet"
 version = "0.2.0"
 dependencies = [
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

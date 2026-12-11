@@ -4,11 +4,19 @@ import {
   type DesktopBridge,
   type PendingUpdate,
 } from "./bridge/desktop.js";
+import {
+  loadIgnoredUpdateVersion,
+  OFFICIAL_DOWNLOAD_PAGE_URL,
+  saveIgnoredUpdateVersion,
+} from "./bridge/updater.js";
 import { DeskPetController } from "./pet/controller.js";
 import { loadSettings, saveSettings } from "./pet/presets.js";
 import type { AppMetaInfo, DeskSettings } from "./types.js";
 import { DeskWorkshopUI, type WorkshopTab } from "./ui/controls.js";
 import { PetHoverPill } from "./ui/pet-pill.js";
+
+const AUTO_CHECK_INITIAL_DELAY_MS = 4500;
+const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
 const DEMO_SEQUENCE = [
   "KeyA",
@@ -49,61 +57,164 @@ function createPreviewPet(
 function createUpdaterController(
   bridge: DesktopBridge,
   workshop: DeskWorkshopUI,
+  onUpdateNotice?: (update: PendingUpdate | null) => void,
 ) {
-  let appMeta: AppMetaInfo = { version: "0.2.0", updaterConfigured: false };
+  let appMeta: AppMetaInfo = {
+    version: "0.2.0",
+    updaterConfigured: false,
+    platform: bridge.isTauri ? undefined : "web",
+  };
+  let metaLoaded = false;
   let pendingUpdate: PendingUpdate | null = null;
+  let checking = false;
+
+  const ensureMeta = async (): Promise<AppMetaInfo> => {
+    if (metaLoaded) return appMeta;
+    try {
+      appMeta = await bridge.getAppMeta();
+      metaLoaded = true;
+      workshop.setAppMeta(appMeta);
+    } catch {
+      // Keep default fallback meta
+    }
+    return appMeta;
+  };
+
+  const openDownloadPage = async (url: string) => {
+    try {
+      await bridge.openExternalUrl(url);
+      workshop.showToast("已在浏览器打开下载页面");
+    } catch {
+      workshop.showToast("无法打开浏览器，请手动访问 mofli.superun.yun");
+    }
+  };
+
+  const setAvailableState = (found: PendingUpdate) => {
+    workshop.setUpdateState({
+      kind: "available",
+      version: found.version,
+      mode: found.mode,
+      body: found.body,
+      releaseUrl: found.releaseUrl,
+      downloadUrl: found.downloadUrl,
+      websiteUrl: found.websiteUrl,
+      assetName: found.assetName,
+      fallbackReason: found.fallbackReason,
+    });
+    const trayText =
+      found.mode === "auto"
+        ? `发现新版本 v${found.version} · 点击更新...`
+        : `发现新版本 v${found.version}（手动下载）...`;
+    void bridge.setTrayUpdateLabel(trayText).catch(() => {});
+    onUpdateNotice?.(found);
+  };
 
   const runUpdateCheck = async (silent = false) => {
-    if (!bridge.isTauri || !appMeta.updaterConfigured) {
-      if (!silent) {
-        workshop.setUpdateState({ kind: "unconfigured" });
-        workshop.showToast("当前版本未配置更新公钥");
-      }
-      return;
+    if (checking) return;
+    checking = true;
+    const meta = await ensureMeta();
+    if (!silent) {
+      workshop.setUpdateState({ kind: "checking" });
     }
-    workshop.setUpdateState({ kind: "checking" });
     try {
-      const found = await bridge.checkForUpdate();
+      const found = await bridge.checkForUpdate(meta);
       pendingUpdate = found;
       if (found) {
-        workshop.setUpdateState({
-          kind: "available",
-          version: found.version,
-          body: found.body,
-        });
-        workshop.showToast(`发现新版本 v${found.version}`);
+        if (silent && loadIgnoredUpdateVersion() === found.version) {
+          return;
+        }
+        if (!silent) {
+          saveIgnoredUpdateVersion(null);
+        }
+        setAvailableState(found);
+        if (!silent) {
+          workshop.showToast(
+            found.mode === "auto"
+              ? `发现新版本 v${found.version}，可一键自动更新`
+              : `发现新版本 v${found.version}，请前往下载页手动更新`,
+          );
+        }
       } else {
-        workshop.setUpdateState({ kind: "up-to-date" });
+        workshop.setUpdateState({ kind: "up-to-date", checkedAt: Date.now() });
+        void bridge.setTrayUpdateLabel(null).catch(() => {});
+        onUpdateNotice?.(null);
         if (!silent) workshop.showToast("当前已是最新版本");
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "检查更新失败";
-      workshop.setUpdateState({ kind: "error", message: msg });
-      if (!silent) workshop.showToast("检查更新失败，请稍后重试");
+      if (!silent) {
+        workshop.setUpdateState({
+          kind: "error",
+          message: `${msg}，可直接前往官网下载最新版本`,
+          fallbackUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+          websiteUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+        });
+        workshop.showToast("检查更新失败，可点击前往官网下载");
+      }
+    } finally {
+      checking = false;
     }
   };
 
   const runInstallUpdate = async () => {
     if (!pendingUpdate) return;
-    workshop.setUpdateState({ kind: "downloading", progress: 0 });
+    // If automatic in-app update is unsupported, gracefully degrade to opening the domestic download page
+    if (pendingUpdate.mode !== "auto" || !pendingUpdate.install) {
+      await openDownloadPage(pendingUpdate.downloadUrl || pendingUpdate.websiteUrl);
+      return;
+    }
+
+    const target = pendingUpdate;
+    const installFn = target.install;
+    if (!installFn) {
+      await openDownloadPage(target.downloadUrl || target.websiteUrl);
+      return;
+    }
+    workshop.setUpdateState({
+      kind: "downloading",
+      version: target.version,
+      progress: 0,
+    });
     try {
-      await pendingUpdate.install((progress) => {
-        workshop.setUpdateState({ kind: "downloading", progress });
+      await installFn((progress) => {
+        workshop.setUpdateState({
+          kind: "downloading",
+          version: target.version,
+          progress,
+        });
       });
     } catch (err) {
-      workshop.setUpdateState({
-        kind: "error",
-        message: err instanceof Error ? err.message : "更新安装失败",
-      });
+      const reason = err instanceof Error ? err.message : "自动安装失败";
+      // Degrade seamlessly to manual download mode & open mofli.superun.yun directly for the user
+      pendingUpdate = {
+        ...target,
+        mode: "manual",
+        install: undefined,
+        fallbackReason: `自动更新暂不可用（${reason}），已为您降级为官网手动下载`,
+      };
+      setAvailableState(pendingUpdate);
+      workshop.showToast("自动更新不可用，已为您打开官网下载页面");
+      await openDownloadPage(pendingUpdate.downloadUrl || pendingUpdate.websiteUrl);
     }
   };
 
-  void bridge.getAppMeta().then((meta) => {
-    appMeta = meta;
-    workshop.setAppMeta(meta);
-  });
+  const skipUpdateVersion = (version: string) => {
+    saveIgnoredUpdateVersion(version);
+    pendingUpdate = null;
+    workshop.setUpdateState({ kind: "idle" });
+    void bridge.setTrayUpdateLabel(null).catch(() => {});
+    onUpdateNotice?.(null);
+    workshop.showToast(`已暂时忽略 v${version} 更新提醒`);
+  };
 
-  return { runUpdateCheck, runInstallUpdate };
+  void ensureMeta();
+
+  return {
+    runUpdateCheck,
+    runInstallUpdate,
+    openDownloadPage,
+    skipUpdateVersion,
+  };
 }
 
 /**
@@ -162,6 +273,12 @@ async function bootstrapSettingsWindow(
     onInstallUpdate() {
       void updater.runInstallUpdate();
     },
+    onOpenDownloadPage(url) {
+      void updater.openDownloadPage(url);
+    },
+    onSkipUpdateVersion(version) {
+      updater.skipUpdateVersion(version);
+    },
     onPetDemo() {
       previewController.petNow("crown");
       void bridge.sendPetCommand("pet");
@@ -189,7 +306,9 @@ async function bootstrapSettingsWindow(
     workshop.setTab(initialTab);
   }
   if (params.get("checkUpdate") === "1") {
-    window.setTimeout(() => void updater.runUpdateCheck(false), 350);
+    window.setTimeout(() => void updater.runUpdateCheck(false), 260);
+  } else if (settings.autoCheckUpdates) {
+    window.setTimeout(() => void updater.runUpdateCheck(true), 600);
   }
 
   // Feed live global input into the studio preview too while visible
@@ -224,6 +343,8 @@ async function bootstrapSettingsWindow(
     workshop.playEnterAnimation();
     if (payload.checkUpdate) {
       void updater.runUpdateCheck(false);
+    } else if (settings.autoCheckUpdates) {
+      void updater.runUpdateCheck(true);
     }
   });
 
@@ -272,6 +393,7 @@ async function bootstrapPetWindow(
   let pill!: PetHoverPill;
   let browserModal: DeskWorkshopUI | null = null;
   let modalPreviewController: DeskPetController | null = null;
+  let browserUpdater: ReturnType<typeof createUpdaterController> | null = null;
 
   const openSettings = (tab?: WorkshopTab, checkUpdate = false) => {
     if (bridge.isTauri) {
@@ -281,6 +403,9 @@ async function bootstrapPetWindow(
       modalPreviewController?.applySettings({ ...settings, scale: 1 });
       modalPreviewController?.setPaused(false);
       browserModal.openModal(tab);
+      if (checkUpdate) {
+        void browserUpdater?.runUpdateCheck(false);
+      }
     }
   };
 
@@ -364,12 +489,20 @@ async function bootstrapPetWindow(
     onSimulateKeyBurst() {
       triggerTypingDemo();
     },
+    onOpenUpdate() {
+      pill.setAvailableUpdate(null);
+      openSettings("prefs", true);
+    },
+    onDismissUpdate(version) {
+      saveIgnoredUpdateVersion(version);
+      void bridge.setTrayUpdateLabel(null).catch(() => {});
+      pill.showToast(`已暂时忽略 v${version}`);
+    },
   });
   pill.setClickThrough(settings.clickThrough);
 
   // Browser preview mounts the same two-column Workshop as a smooth centered modal
   if (!bridge.isTauri) {
-    let updater!: ReturnType<typeof createUpdaterController>;
     browserModal = new DeskWorkshopUI(appRoot, settings, "modal", {
       onChange(next) {
         applySettingsLocal(next, false);
@@ -400,10 +533,16 @@ async function bootstrapPetWindow(
         modalPreviewController?.triggerPrivacyDemo(3400);
       },
       onCheckUpdate() {
-        void updater.runUpdateCheck(false);
+        void browserUpdater?.runUpdateCheck(false);
       },
       onInstallUpdate() {
-        void updater.runInstallUpdate();
+        void browserUpdater?.runInstallUpdate();
+      },
+      onOpenDownloadPage(url) {
+        void browserUpdater?.openDownloadPage(url);
+      },
+      onSkipUpdateVersion(version) {
+        browserUpdater?.skipUpdateVersion(version);
       },
       onPetDemo() {
         controller.petNow("crown");
@@ -421,7 +560,14 @@ async function bootstrapPetWindow(
       settings,
     );
     modalPreviewController.setPaused(true);
-    updater = createUpdaterController(bridge, browserModal);
+    browserUpdater = createUpdaterController(
+      bridge,
+      browserModal,
+      (found) => {
+        if (found) pill.setAvailableUpdate(found.version, found.mode);
+        else pill.setAvailableUpdate(null);
+      },
+    );
     void bridge.getPermission().then((st) => browserModal?.setPermission(st));
     void bridge
       .getAutostartEnabled()
@@ -434,6 +580,41 @@ async function bootstrapPetWindow(
       "浏览器预览模式：直接敲击键盘、移动/点击鼠标，或右键打开独立设置工坊";
     appRoot.append(hint);
   }
+
+  // Automatic background update check on startup + every 12h (respects autoCheckUpdates & ignored version)
+  const runBackgroundUpdateCheck = async () => {
+    if (!settings.autoCheckUpdates) return;
+    if (!bridge.isTauri) {
+      await browserUpdater?.runUpdateCheck(true);
+      return;
+    }
+    try {
+      const meta = await bridge.getAppMeta();
+      const found = await bridge.checkForUpdate(meta);
+      if (!found) {
+        pill.setAvailableUpdate(null);
+        void bridge.setTrayUpdateLabel(null).catch(() => {});
+        return;
+      }
+      if (loadIgnoredUpdateVersion() === found.version) return;
+      pill.setAvailableUpdate(found.version, found.mode);
+      const trayText =
+        found.mode === "auto"
+          ? `发现新版本 v${found.version} · 点击更新...`
+          : `发现新版本 v${found.version}（手动下载）...`;
+      void bridge.setTrayUpdateLabel(trayText).catch(() => {});
+      pill.showToast(
+        found.mode === "auto"
+          ? `发现新版本 v${found.version}，点击可更新`
+          : `发现新版本 v${found.version}，点击前往下载`,
+      );
+    } catch {
+      // Background checks fail silently so offline launches stay calm
+    }
+  };
+
+  window.setTimeout(() => void runBackgroundUpdateCheck(), AUTO_CHECK_INITIAL_DELAY_MS);
+  window.setInterval(() => void runBackgroundUpdateCheck(), AUTO_CHECK_INTERVAL_MS);
 
   if (bridge.isTauri && settings.scale !== 1) {
     void bridge.setWindowScale(settings.scale);

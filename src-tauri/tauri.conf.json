@@ -35,6 +35,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
+        "https://mofli.superun.yun/latest.json",
         "https://github.com/iHeyTang/mofli-deskpet/releases/latest/download/latest.json"
       ],
       "pubkey": ""
