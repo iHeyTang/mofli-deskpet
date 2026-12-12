@@ -1,14 +1,21 @@
 import {
   PetRegistry,
+  sanitizeCreatureBundle,
   type Attachment,
+  type AttachmentInstance,
+  type CreatureBundle,
   type PetConfig,
+  type PetEngine,
+  type RigConfig,
   type Skin,
+  type SurfaceMark,
 } from "@mofli/core";
 import {
   DESK_PROP_THEMES,
   beanSkin,
   bloubSkin,
   characterPresets,
+  declarativeAttachments,
   defineDeskLaptop,
   defineDeskSetup,
   deskProps,
@@ -16,6 +23,7 @@ import {
   grovePack,
   parts,
   stoneSkin,
+  validateBloubDesign,
   type DeskPropThemeId,
 } from "@mofli/grove";
 import {
@@ -26,7 +34,9 @@ import {
 import type {
   AttachmentParamMap,
   BaseSkinId,
+  BuddyProfile,
   CharacterPreset,
+  DeclarativeContourDesign,
   DeskPropId,
   DeskSettings,
   EyeStyle,
@@ -69,6 +79,66 @@ export const SHAPE_OPTIONS: readonly {
   })),
 ];
 
+export interface DeclarativeShapeOption {
+  id: string;
+  label: string;
+  design: DeclarativeContourDesign;
+}
+
+/** Mofli 0.5.0 declarative silhouette shapes compiled via BloubContourSpec. */
+export const DECLARATIVE_SHAPE_OPTIONS: readonly DeclarativeShapeOption[] = [
+  {
+    id: "cloud",
+    label: "云朵软团",
+    design: { version: 1, motion: "mellow", shapeSpec: { base: "cloud" } },
+  },
+  {
+    id: "onigiri",
+    label: "饭团",
+    design: { version: 1, motion: "steady", shapeSpec: { base: "onigiri" } },
+  },
+  {
+    id: "toast",
+    label: "吐司",
+    design: { version: 1, motion: "mellow", shapeSpec: { base: "toast" } },
+  },
+  {
+    id: "ghost",
+    label: "小幽灵",
+    design: { version: 1, motion: "spry", shapeSpec: { base: "ghost" } },
+  },
+  {
+    id: "cat-mochi",
+    label: "猫耳团",
+    design: {
+      version: 1,
+      motion: "spry",
+      shapeSpec: {
+        base: "oval",
+        flatBottom: 0.14,
+        smooth: 0,
+        features: [{ angle: -54, height: 0.44, width: 10, mirror: true }],
+      },
+    },
+  },
+  {
+    id: "star",
+    label: "毛绒星",
+    design: { version: 1, motion: "spry", shapeSpec: { base: "star" } },
+  },
+];
+
+export function matchDeclarativeShapeId(
+  design: DeclarativeContourDesign | null | undefined,
+): string | null {
+  if (!design?.shapeSpec) return null;
+  const sig = JSON.stringify(design.shapeSpec);
+  const found = DECLARATIVE_SHAPE_OPTIONS.find(
+    (opt) => JSON.stringify(opt.design.shapeSpec) === sig,
+  );
+  return found?.id ?? null;
+}
+
 export const EYE_STYLE_OPTIONS: readonly { id: EyeStyle; label: string }[] = [
   { id: "solid", label: "实心眼" },
   { id: "socket", label: "眼眶眼" },
@@ -109,6 +179,12 @@ export const BODY_COLOR_SWATCHES: readonly { hex: string; label: string }[] = [
 ];
 
 const OFFICIAL_PRESET_ZH_NAMES: Record<string, string> = {
+  "cloud-boba": "云朵奶茶",
+  onigiri: "饭团君",
+  "cozy-toast": "暖烘吐司",
+  "little-ghost": "小幽灵",
+  "cat-mochi": "猫团子",
+  "plush-star": "星星团",
   gentleman: "绅士",
   scholar: "学者",
   artist: "画家",
@@ -139,6 +215,7 @@ const ACCESSORY_NAMES: Record<string, string> = {
   beret: "贝雷帽",
   crown: "小皇冠",
   halo: "光环",
+  "star-halo": "星光环",
   sprout: "小芽",
   "witch-hat": "巫师帽",
   beanie: "针织帽",
@@ -226,15 +303,53 @@ function categoryForMount(mount: string): Exclude<AccessoryCategoryId, "all"> {
   return "face";
 }
 
-/** All 53 wearable accessories from @mofli/grove@0.4.0 (excluding interactive stage props). */
-export const ALL_ACCESSORIES: readonly ToggleableAccessory[] = parts.map(
-  (entry) => ({
+const ALL_WEARABLE_ENTRIES = [
+  ...parts,
+  ...declarativeAttachments.filter(
+    (entry) => entry.attachment.mount !== "character.prop",
+  ),
+];
+
+/** All 54 wearable accessories from @mofli/grove@0.5.0 (53 classic + star-halo). */
+export const ALL_ACCESSORIES: readonly ToggleableAccessory[] =
+  ALL_WEARABLE_ENTRIES.map((entry) => ({
     id: entry.attachment.id,
     label: ACCESSORY_NAMES[entry.attachment.id] ?? entry.name,
     mount: entry.attachment.mount,
     category: categoryForMount(entry.attachment.mount),
-  }),
-);
+  }));
+
+export const PROP_STATE_ZH_NAMES: Record<string, string> = {
+  idle: "静置待机",
+  slow: "稳健输入",
+  rapid: "疾速连打",
+  browse: "鼠标浏览",
+  sketch: "随手涂鸦",
+  detail: "精细勾线",
+  gentle: "轻扫和弦",
+  solo: "激情独奏",
+  casual: "休闲游玩",
+  combo: "搓招连打",
+  melody: "舒缓旋律",
+  arpeggio: "急速琶音",
+  read: "静心阅读",
+  skim: "飞速翻阅",
+  warm: "捧杯暖手",
+  sip: "惬意品尝",
+  standby: "静候开播",
+  talking: "热情开麦",
+  calm: "静心敲木鱼",
+  frenzy: "功德暴击",
+  aim: "举镜取景",
+  burst: "咔嚓连拍",
+  shake: "欢快摇珍珠",
+  swish: "轻挥魔杖",
+  cast: "施放星咒",
+};
+
+export function labelForPropState(id: string, fallback?: string): string {
+  return PROP_STATE_ZH_NAMES[id] ?? fallback ?? id;
+}
 
 export interface DeskPropOption {
   id: DeskPropId;
@@ -248,7 +363,7 @@ export const DESK_PROP_OPTIONS: readonly DeskPropOption[] = [
   {
     id: "desk-workstation",
     label: "键鼠桌搭",
-    hint: "机械键盘 + 鼠标 + 立体漂浮键帽",
+    hint: "机械键盘 + 鼠标 + 立体漂浮键帽，支持慢敲/疾走/浏览态",
     supportsKeycaps: true,
     supportsWorkstationParts: true,
   },
@@ -258,15 +373,17 @@ export const DESK_PROP_OPTIONS: readonly DeskPropOption[] = [
     hint: "小爪藏在屏幕后敲代码，背面发光脉冲",
     supportsKeycaps: true,
   },
-  { id: "desk-tablet", label: "数位板", hint: "跟随鼠标挥笔涂鸦" },
-  { id: "prop-guitar", label: "木吉他", hint: "敲键扫弦，音孔荡出声波" },
-  { id: "prop-gamepad", label: "复古手柄", hint: "按方向键与 AB 键连打" },
-  { id: "prop-synth", label: "合成器", hint: "黑白琴键随敲击弹奏" },
-  { id: "prop-muyu", label: "电子木鱼", hint: "敲键积功德，木鱼咚咚响" },
-  { id: "prop-camera", label: "复古相机", hint: "敲键举起相机咔嚓抓拍" },
-  { id: "prop-book", label: "翻开的书", hint: "伴随阅读翻页点头" },
-  { id: "prop-mug", label: "热饮杯", hint: "捧着暖杯冒热气" },
-  { id: "prop-mic", label: "播客麦", hint: "桌面录音麦伴聊" },
+  { id: "desk-tablet", label: "数位板", hint: "跟随鼠标挥笔涂鸦与精细勾线" },
+  { id: "prop-guitar", label: "木吉他", hint: "敲键扫弦，疾走进入激情独奏" },
+  { id: "prop-gamepad", label: "复古手柄", hint: "按方向键与 AB 键连打搓招" },
+  { id: "prop-synth", label: "合成器", hint: "黑白琴键随敲击弹奏旋律与琶音" },
+  { id: "prop-muyu", label: "电子木鱼", hint: "敲键或点击木鱼积功德 +1" },
+  { id: "prop-camera", label: "复古相机", hint: "举镜取景或连拍抓拍闪光" },
+  { id: "prop-boba", label: "珍珠奶茶", hint: "慢品吸珍珠或欢快晃动奶杯" },
+  { id: "prop-magic-wand", label: "魔法棒", hint: "轻挥魔杖或施放星光法阵" },
+  { id: "prop-book", label: "翻开的书", hint: "伴随阅读翻页点头与速读" },
+  { id: "prop-mug", label: "热饮杯", hint: "捧着暖杯冒热气、时不时喝一口" },
+  { id: "prop-mic", label: "播客麦", hint: "桌面录音麦伴聊开播" },
   { id: "none", label: "纯享桌宠", hint: "收起桌面道具，只留 3D 小爪" },
 ];
 
@@ -280,9 +397,12 @@ export const DESK_THEME_OPTIONS: readonly {
   { id: "midnight", label: "午夜石墨", swatch: "#2a2f36" },
 ];
 
-const deskPropById = new Map<string, Attachment>(
-  deskProps.map((entry) => [entry.attachment.id, entry.attachment]),
-);
+const deskPropById = new Map<string, Attachment>([
+  ...deskProps.map((entry) => [entry.attachment.id, entry.attachment] as const),
+  ...declarativeAttachments
+    .filter((entry) => entry.attachment.mount === "character.prop")
+    .map((entry) => [entry.attachment.id, entry.attachment] as const),
+]);
 
 const VALID_PROP_IDS = new Set<string>(DESK_PROP_OPTIONS.map((p) => p.id));
 const VALID_THEME_IDS = new Set<string>(DESK_THEME_OPTIONS.map((t) => t.id));
@@ -442,33 +562,74 @@ function defaultEyeStyleForSkin(skinId: BaseSkinId): EyeStyle {
   return skinId === "mofli-stone" ? "socket" : "solid";
 }
 
-/** All 18 official curated multi-color & multi-material presets directly from @mofli/grove@0.4.0. */
+const wearableMountById = new Map(
+  ALL_WEARABLE_ENTRIES.map((entry) => [
+    entry.attachment.id,
+    entry.attachment.mount,
+  ]),
+);
+
+/** Deduplicate wearable accessories so at most one occupies each exclusive mount. */
+export function resolveExclusiveAttachments(ids: readonly string[]): string[] {
+  const usedMounts = new Set<string>();
+  const kept: string[] = [];
+  for (let i = ids.length - 1; i >= 0; i--) {
+    const id = ids[i]!;
+    const mount = wearableMountById.get(id);
+    if (!mount || usedMounts.has(mount)) continue;
+    usedMounts.add(mount);
+    kept.unshift(id);
+  }
+  return kept;
+}
+
+/** All 24 official curated multi-color, multi-material & declarative presets directly from @mofli/grove@0.5.0. */
 export const MOFLI_OFFICIAL_PRESETS: readonly CharacterPreset[] =
   characterPresets.map((preset) => {
     const skinId = normalizeBaseSkinId(preset.skinId);
     const material: BodyMaterial =
       (preset.variants?.material as BodyMaterial | undefined) ?? "velvet";
     const bodyColor = preset.colors?.body ?? "#20231f";
+    const paperColor = preset.colors?.paper ?? "#fffdf9";
+    const eyeStyle: EyeStyle =
+      preset.variants?.eyes === "socket"
+        ? "socket"
+        : preset.variants?.eyes === "solid"
+          ? "solid"
+          : defaultEyeStyleForSkin(skinId);
     const matLabel =
       MATERIAL_OPTIONS.find((m) => m.id === material)?.label ?? "哑光";
     const params: AttachmentParamMap = {};
+    const wearables: string[] = [];
+    let recommendedPropId: DeskPropId | undefined;
     for (const att of preset.attachments) {
       if (att.parameters && Object.keys(att.parameters).length > 0) {
         params[att.type] = { ...att.parameters };
+      }
+      if (VALID_PROP_IDS.has(att.type) && att.type !== "none") {
+        recommendedPropId = att.type as DeskPropId;
+      } else if (wearableMountById.has(att.type)) {
+        wearables.push(att.type);
       }
     }
     return {
       id: `mofli-${preset.id}`,
       name: OFFICIAL_PRESET_ZH_NAMES[preset.id] ?? preset.name,
-      subtitle: matLabel,
+      subtitle: preset.design ? `新轮廓 · ${matLabel}` : matLabel,
       group: "mofli",
       skinId,
       shape: null,
-      eyeStyle: defaultEyeStyleForSkin(skinId),
+      ...(preset.design ? { design: structuredClone(preset.design) } : {}),
+      ...(preset.markings?.length
+        ? { markings: structuredClone(preset.markings) }
+        : {}),
+      ...(preset.rigConfig ? { rigConfig: structuredClone(preset.rigConfig) } : {}),
+      ...(recommendedPropId ? { recommendedPropId } : {}),
+      eyeStyle,
       bodyColor,
-      paperColor: "#fffdf9",
+      paperColor,
       material,
-      attachments: preset.attachments.map((a) => a.type),
+      attachments: wearables,
       attachmentParams: Object.keys(params).length > 0 ? params : undefined,
     };
   });
@@ -482,6 +643,9 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   presetId: "ginger-fluffy",
   skinId: "mofli-dough",
   shape: null,
+  design: null,
+  markings: undefined,
+  presetRigConfig: undefined,
   eyeStyle: "solid",
   material: "fluffy",
   bodyColor: "#d97a43",
@@ -494,6 +658,8 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   showKeyLabels: true,
   trackGaze: true,
   gazeStrength: 0.78,
+  autonomousLife: true,
+  visualCues: true,
   scale: 1,
   idleSleepSeconds: 60,
   clickThrough: false,
@@ -501,6 +667,7 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   attachments: ["cat-ears", "whiskers", "bell-collar"],
   attachmentParams: {},
   customConfig: null,
+  customBundle: null,
   savedPresets: [],
 };
 
@@ -532,27 +699,24 @@ function paperColorForBody(hex: string, fallback = "#fffdf9"): string {
   return lum > 0.72 ? "#221f1b" : fallback;
 }
 
-const wearableMountById = new Map(
-  parts.map((entry) => [entry.attachment.id, entry.attachment.mount]),
-);
+export function hasCustomImport(settings: DeskSettings): boolean {
+  return Boolean(settings.customBundle || settings.customConfig);
+}
 
-/** Deduplicate wearable accessories so at most one occupies each exclusive mount. */
-export function resolveExclusiveAttachments(ids: readonly string[]): string[] {
-  const usedMounts = new Set<string>();
-  const kept: string[] = [];
-  for (let i = ids.length - 1; i >= 0; i--) {
-    const id = ids[i]!;
-    const mount = wearableMountById.get(id);
-    if (!mount || usedMounts.has(mount)) continue;
-    usedMounts.add(mount);
-    kept.unshift(id);
+export function getImportedSkinName(settings: DeskSettings): string | null {
+  if (settings.customBundle) {
+    return settings.customBundle.config.skin?.name || "自定义包";
   }
-  return kept;
+  if (settings.customConfig) {
+    return settings.customConfig.skin?.name || "Studio 形象";
+  }
+  return null;
 }
 
 export function buildPetConfig(settings: DeskSettings): PetConfig {
-  if (settings.customConfig) {
-    const cloned = structuredClone(settings.customConfig);
+  const customSource = settings.customBundle?.config ?? settings.customConfig;
+  if (customSource) {
+    const cloned = structuredClone(customSource);
     cloned.skin.variants = {
       ...(cloned.skin.variants ?? {}),
       hands: settings.showPaws ? "paws" : "none",
@@ -569,8 +733,22 @@ export function buildPetConfig(settings: DeskSettings): PetConfig {
     preset?.paperColor ?? "#fffdf9",
   );
 
-  const rigConfig = structuredClone(base.rigConfig ?? {});
-  if (settings.shape !== null && Number.isInteger(settings.shape)) {
+  const rigConfig: RigConfig = {
+    ...structuredClone(base.rigConfig ?? {}),
+    ...(settings.presetRigConfig
+      ? structuredClone(settings.presetRigConfig)
+      : {}),
+  };
+
+  let validatedDesign: unknown;
+  if (settings.design) {
+    try {
+      validatedDesign = validateBloubDesign(settings.design);
+      rigConfig.shape = -1;
+    } catch {
+      validatedDesign = undefined;
+    }
+  } else if (settings.shape !== null && Number.isInteger(settings.shape)) {
     rigConfig.shape = settings.shape;
   }
 
@@ -589,6 +767,10 @@ export function buildPetConfig(settings: DeskSettings): PetConfig {
       material: settings.material,
       hands: settings.showPaws ? "paws" : "none",
     },
+    ...(validatedDesign ? { design: validatedDesign } : {}),
+    ...(settings.markings?.length
+      ? { markings: structuredClone(settings.markings) }
+      : {}),
     rigConfig,
   };
 
@@ -609,12 +791,50 @@ export function buildPetConfig(settings: DeskSettings): PetConfig {
   };
 }
 
-export function suggestPresetName(settings: DeskSettings): string {
-  if (settings.customConfig) {
-    return settings.customConfig.skin?.name || "导入形象";
+/**
+ * Resolve DeskSettings into a validated PetEngine + wearable AttachmentInstances,
+ * supporting built-in presets, declarative 0.5.0 silhouettes, Studio PetConfigs,
+ * AND pure-JSON CreatureBundles (with inline custom accessories/props).
+ */
+export function resolveSettingsEngine(
+  settings: DeskSettings,
+  registry: PetRegistry,
+): {
+  config: PetConfig;
+  engine: PetEngine;
+  instances: AttachmentInstance[];
+} {
+  if (settings.customBundle) {
+    const bundle = structuredClone(settings.customBundle);
+    bundle.config.skin.variants = {
+      ...(bundle.config.skin.variants ?? {}),
+      hands: settings.showPaws ? "paws" : "none",
+    };
+    const resolved = registry.resolveBundle(bundle, {
+      register: true,
+      replace: true,
+    });
+    return {
+      config: resolved.config,
+      engine: resolved.engine,
+      instances: resolved.instances,
+    };
   }
+  const config = buildPetConfig(settings);
+  return registry.resolve(config);
+}
+
+export function suggestPresetName(settings: DeskSettings): string {
+  const importedName = getImportedSkinName(settings);
+  if (importedName) return importedName;
+  const declId = matchDeclarativeShapeId(settings.design);
+  const declLabel = declId
+    ? DECLARATIVE_SHAPE_OPTIONS.find((d) => d.id === declId)?.label
+    : undefined;
   const skinLabel =
-    BASE_SKIN_OPTIONS.find((s) => s.id === settings.skinId)?.label ?? "棉团";
+    declLabel ??
+    BASE_SKIN_OPTIONS.find((s) => s.id === settings.skinId)?.label ??
+    "棉团";
   const matLabel =
     MATERIAL_OPTIONS.find((m) => m.id === settings.material)?.label ?? "毛绒";
   const count = settings.savedPresets.length + 1;
@@ -639,8 +859,18 @@ export function upsertSavedPreset(
     attachmentParams: settings.attachmentParams
       ? structuredClone(settings.attachmentParams)
       : {},
+    design: settings.design ? structuredClone(settings.design) : null,
+    markings: settings.markings?.length
+      ? structuredClone(settings.markings)
+      : undefined,
+    presetRigConfig: settings.presetRigConfig
+      ? structuredClone(settings.presetRigConfig)
+      : undefined,
     customConfig: settings.customConfig
       ? structuredClone(settings.customConfig)
+      : null,
+    customBundle: settings.customBundle
+      ? structuredClone(settings.customBundle)
       : null,
     createdAt: Date.now(),
   };
@@ -669,6 +899,13 @@ export function applySavedPreset(
     presetId: preset.id,
     skinId: normalizeBaseSkinId(preset.skinId),
     shape: preset.shape ?? null,
+    design: preset.design ? structuredClone(preset.design) : null,
+    markings: preset.markings?.length
+      ? structuredClone(preset.markings)
+      : undefined,
+    presetRigConfig: preset.presetRigConfig
+      ? structuredClone(preset.presetRigConfig)
+      : undefined,
     eyeStyle: preset.eyeStyle ?? defaultEyeStyleForSkin(preset.skinId),
     bodyColor: preset.bodyColor,
     material: preset.material,
@@ -678,6 +915,9 @@ export function applySavedPreset(
       : {},
     customConfig: preset.customConfig
       ? structuredClone(preset.customConfig)
+      : null,
+    customBundle: preset.customBundle
+      ? structuredClone(preset.customBundle)
       : null,
   };
 }
@@ -719,69 +959,124 @@ function sanitizeSavedPresets(raw: unknown): SavedAppearancePreset[] {
         p.attachmentParams && typeof p.attachmentParams === "object"
           ? (p.attachmentParams as AttachmentParamMap)
           : {},
+      design: p.design ?? null,
+      markings: Array.isArray(p.markings)
+        ? (p.markings as SurfaceMark[])
+        : undefined,
+      presetRigConfig:
+        p.presetRigConfig && typeof p.presetRigConfig === "object"
+          ? (p.presetRigConfig as RigConfig)
+          : undefined,
       customConfig: p.customConfig ?? null,
+      customBundle: p.customBundle ?? null,
       createdAt: typeof p.createdAt === "number" ? p.createdAt : Date.now(),
     });
   }
   return valid;
 }
 
+export const MAX_CROWD_PETS = 5;
+export const BUDDY_SLOT_IDS = ["pet-1", "pet-2", "pet-3", "pet-4"] as const;
+
+const BUDDIES_STORAGE_KEY = "mofli.deskpet.buddies.v1";
+
+const DEFAULT_BUDDY_PRESET_LINEUP: readonly {
+  presetId: string;
+  propId?: DeskPropId;
+}[] = [
+  { presetId: "mofli-cloud-boba", propId: "prop-boba" },
+  { presetId: "mofli-onigiri", propId: "prop-muyu" },
+  { presetId: "mofli-cozy-toast", propId: "prop-magic-wand" },
+  { presetId: "mofli-little-ghost", propId: "prop-guitar" },
+  { presetId: "cat-calico", propId: "prop-gamepad" },
+  { presetId: "mofli-plush-star", propId: "prop-synth" },
+  { presetId: "cat-matcha", propId: "prop-mug" },
+  { presetId: "cat-sakura", propId: "prop-camera" },
+];
+
+export function sanitizeSettingsObject(
+  parsed: Partial<DeskSettings>,
+): DeskSettings {
+  const matchedPreset =
+    typeof parsed.presetId === "string"
+      ? findPreset(parsed.presetId)
+      : undefined;
+  const skinId = parsed.skinId
+    ? normalizeBaseSkinId(parsed.skinId)
+    : matchedPreset?.skinId ?? DEFAULT_SETTINGS.skinId;
+  const eyeStyle: EyeStyle =
+    parsed.eyeStyle === "socket" || parsed.eyeStyle === "solid"
+      ? parsed.eyeStyle
+      : matchedPreset?.eyeStyle ?? defaultEyeStyleForSkin(skinId);
+  const propId: DeskPropId =
+    typeof parsed.propId === "string" && VALID_PROP_IDS.has(parsed.propId)
+      ? (parsed.propId as DeskPropId)
+      : DEFAULT_SETTINGS.propId;
+  const deskTheme: DeskPropThemeId =
+    typeof parsed.deskTheme === "string" &&
+    VALID_THEME_IDS.has(parsed.deskTheme)
+      ? (parsed.deskTheme as DeskPropThemeId)
+      : DEFAULT_SETTINGS.deskTheme;
+  const propSize =
+    typeof parsed.propSize === "number" && Number.isFinite(parsed.propSize)
+      ? Math.max(0.75, Math.min(1.25, parsed.propSize))
+      : DEFAULT_SETTINGS.propSize;
+
+  return {
+    ...structuredClone(DEFAULT_SETTINGS),
+    ...parsed,
+    skinId,
+    shape: typeof parsed.shape === "number" ? parsed.shape : null,
+    design: parsed.design ?? matchedPreset?.design ?? null,
+    markings: Array.isArray(parsed.markings)
+      ? (parsed.markings as SurfaceMark[])
+      : matchedPreset?.markings
+        ? structuredClone([...matchedPreset.markings])
+        : undefined,
+    presetRigConfig:
+      parsed.presetRigConfig && typeof parsed.presetRigConfig === "object"
+        ? (parsed.presetRigConfig as RigConfig)
+        : matchedPreset?.rigConfig
+          ? structuredClone(matchedPreset.rigConfig)
+          : undefined,
+    eyeStyle,
+    propId,
+    deskTheme,
+    propSize,
+    autonomousLife:
+      typeof parsed.autonomousLife === "boolean"
+        ? parsed.autonomousLife
+        : DEFAULT_SETTINGS.autonomousLife,
+    visualCues:
+      typeof parsed.visualCues === "boolean"
+        ? parsed.visualCues
+        : DEFAULT_SETTINGS.visualCues,
+    // Always start unlocked so the user can never get locked out on launch
+    clickThrough: false,
+    autoCheckUpdates:
+      typeof parsed.autoCheckUpdates === "boolean"
+        ? parsed.autoCheckUpdates
+        : DEFAULT_SETTINGS.autoCheckUpdates,
+    attachments: Array.isArray(parsed.attachments)
+      ? resolveExclusiveAttachments(
+          parsed.attachments.filter((v): v is string => typeof v === "string"),
+        )
+      : [...DEFAULT_SETTINGS.attachments],
+    attachmentParams:
+      parsed.attachmentParams && typeof parsed.attachmentParams === "object"
+        ? parsed.attachmentParams
+        : {},
+    customConfig: parsed.customConfig ?? null,
+    customBundle: parsed.customBundle ?? null,
+    savedPresets: sanitizeSavedPresets(parsed.savedPresets),
+  };
+}
+
 export function loadSettings(): DeskSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return structuredClone(DEFAULT_SETTINGS);
-    const parsed = JSON.parse(raw) as Partial<DeskSettings>;
-    const matchedPreset =
-      typeof parsed.presetId === "string"
-        ? findPreset(parsed.presetId)
-        : undefined;
-    const skinId = parsed.skinId
-      ? normalizeBaseSkinId(parsed.skinId)
-      : matchedPreset?.skinId ?? DEFAULT_SETTINGS.skinId;
-    const eyeStyle: EyeStyle =
-      parsed.eyeStyle === "socket" || parsed.eyeStyle === "solid"
-        ? parsed.eyeStyle
-        : matchedPreset?.eyeStyle ?? defaultEyeStyleForSkin(skinId);
-    const propId: DeskPropId =
-      typeof parsed.propId === "string" && VALID_PROP_IDS.has(parsed.propId)
-        ? (parsed.propId as DeskPropId)
-        : DEFAULT_SETTINGS.propId;
-    const deskTheme: DeskPropThemeId =
-      typeof parsed.deskTheme === "string" &&
-      VALID_THEME_IDS.has(parsed.deskTheme)
-        ? (parsed.deskTheme as DeskPropThemeId)
-        : DEFAULT_SETTINGS.deskTheme;
-    const propSize =
-      typeof parsed.propSize === "number" && Number.isFinite(parsed.propSize)
-        ? Math.max(0.75, Math.min(1.25, parsed.propSize))
-        : DEFAULT_SETTINGS.propSize;
-
-    return {
-      ...structuredClone(DEFAULT_SETTINGS),
-      ...parsed,
-      skinId,
-      shape: typeof parsed.shape === "number" ? parsed.shape : null,
-      eyeStyle,
-      propId,
-      deskTheme,
-      propSize,
-      // Always start unlocked so the user can never get locked out on launch
-      clickThrough: false,
-      autoCheckUpdates:
-        typeof parsed.autoCheckUpdates === "boolean"
-          ? parsed.autoCheckUpdates
-          : DEFAULT_SETTINGS.autoCheckUpdates,
-      attachments: Array.isArray(parsed.attachments)
-        ? resolveExclusiveAttachments(
-            parsed.attachments.filter((v): v is string => typeof v === "string"),
-          )
-        : [...DEFAULT_SETTINGS.attachments],
-      attachmentParams:
-        parsed.attachmentParams && typeof parsed.attachmentParams === "object"
-          ? parsed.attachmentParams
-          : {},
-      savedPresets: sanitizeSavedPresets(parsed.savedPresets),
-    };
+    return sanitizeSettingsObject(JSON.parse(raw) as Partial<DeskSettings>);
   } catch {
     return structuredClone(DEFAULT_SETTINGS);
   }
@@ -796,11 +1091,174 @@ export function saveSettings(settings: DeskSettings): void {
   }
 }
 
+export function getPetDisplayName(settings: DeskSettings): string {
+  const imported = getImportedSkinName(settings);
+  if (imported) return imported;
+  const saved = settings.savedPresets.find((p) => p.id === settings.presetId);
+  if (saved) return saved.name;
+  const preset = findPreset(settings.presetId);
+  if (preset) return preset.name;
+  const declId = matchDeclarativeShapeId(settings.design);
+  if (declId) {
+    const label = DECLARATIVE_SHAPE_OPTIONS.find((d) => d.id === declId)?.label;
+    if (label) return label;
+  }
+  return (
+    BASE_SKIN_OPTIONS.find((s) => s.id === settings.skinId)?.label ?? "毛绒伙伴"
+  );
+}
+
+export function mergeSharedGlobalSettings(
+  target: DeskSettings,
+  source: DeskSettings,
+): DeskSettings {
+  return {
+    ...target,
+    scale: source.scale,
+    clickThrough: source.clickThrough,
+    autoCheckUpdates: source.autoCheckUpdates,
+    idleSleepSeconds: source.idleSleepSeconds,
+    autonomousLife: source.autonomousLife,
+    visualCues: source.visualCues,
+    trackGaze: source.trackGaze,
+    gazeStrength: source.gazeStrength,
+    savedPresets: structuredClone(source.savedPresets),
+  };
+}
+
+export function loadBuddies(): BuddyProfile[] {
+  try {
+    const raw = localStorage.getItem(BUDDIES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: BuddyProfile[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const b = item as Partial<BuddyProfile>;
+      if (
+        typeof b.id !== "string" ||
+        !(BUDDY_SLOT_IDS as readonly string[]).includes(b.id) ||
+        seen.has(b.id)
+      ) {
+        continue;
+      }
+      seen.add(b.id);
+      const settings = sanitizeSettingsObject(
+        (b.settings ?? {}) as Partial<DeskSettings>,
+      );
+      out.push({
+        id: b.id,
+        name:
+          typeof b.name === "string" && b.name.trim()
+            ? b.name.trim()
+            : getPetDisplayName(settings),
+        settings,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveBuddies(buddies: readonly BuddyProfile[]): void {
+  try {
+    const clean = buddies
+      .filter((b) => (BUDDY_SLOT_IDS as readonly string[]).includes(b.id))
+      .slice(0, MAX_CROWD_PETS - 1)
+      .map((b) => ({
+        id: b.id,
+        name: b.name || getPetDisplayName(b.settings),
+        settings: { ...b.settings, clickThrough: false },
+      }));
+    localStorage.setItem(BUDDIES_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function allocateNextBuddySlot(
+  buddies: readonly BuddyProfile[],
+): string | null {
+  const used = new Set(buddies.map((b) => b.id));
+  for (const slot of BUDDY_SLOT_IDS) {
+    if (!used.has(slot)) return slot;
+  }
+  return null;
+}
+
+export function createDefaultBuddyProfile(
+  slotId: string,
+  usedPresetIds: readonly string[],
+  baseSettings: DeskSettings,
+): BuddyProfile {
+  const usedSet = new Set(usedPresetIds);
+  const pick =
+    DEFAULT_BUDDY_PRESET_LINEUP.find((c) => !usedSet.has(c.presetId)) ??
+    DEFAULT_BUDDY_PRESET_LINEUP[
+      usedPresetIds.length % DEFAULT_BUDDY_PRESET_LINEUP.length
+    ]!;
+  const preset = findPreset(pick.presetId) ?? ALL_BUILTIN_PRESETS[0]!;
+  const settings: DeskSettings = {
+    ...structuredClone(DEFAULT_SETTINGS),
+    ...mergeSharedGlobalSettings(DEFAULT_SETTINGS, baseSettings),
+    presetId: preset.id,
+    skinId: preset.skinId,
+    shape: preset.shape,
+    design: preset.design ? structuredClone(preset.design) : null,
+    markings: preset.markings
+      ? structuredClone([...preset.markings])
+      : undefined,
+    presetRigConfig: preset.rigConfig
+      ? structuredClone(preset.rigConfig)
+      : undefined,
+    eyeStyle: preset.eyeStyle,
+    bodyColor: preset.bodyColor,
+    material: preset.material,
+    attachments: [...preset.attachments],
+    attachmentParams: preset.attachmentParams
+      ? structuredClone(preset.attachmentParams)
+      : {},
+    propId: pick.propId ?? preset.recommendedPropId ?? "prop-boba",
+    deskTheme: baseSettings.deskTheme,
+    propSize: baseSettings.propSize,
+    showPaws: true,
+    customConfig: null,
+    customBundle: null,
+  };
+  return {
+    id: slotId,
+    name: preset.name,
+    settings,
+  };
+}
+
+/**
+ * Parse either a classic `@mofli/studio` PetConfig JSON or a Mofli 0.5.0 pure-JSON
+ * CreatureBundle (including inline declarative accessories & interactive props).
+ */
+export function parseImportedCreature(
+  jsonText: string,
+  registry: PetRegistry,
+): { bundle: CreatureBundle; warnings: string[]; customAttachmentCount: number } {
+  const parsed = JSON.parse(jsonText) as unknown;
+  const sanitized = sanitizeCreatureBundle(parsed, registry);
+  const resolved = registry.resolveBundle(sanitized.bundle, {
+    register: true,
+    replace: true,
+  });
+  return {
+    bundle: resolved.bundle,
+    warnings: sanitized.warnings,
+    customAttachmentCount: resolved.customAttachments.length,
+  };
+}
+
 export function parseStudioPetConfig(
   jsonText: string,
   registry: PetRegistry,
 ): PetConfig {
-  const parsed = JSON.parse(jsonText) as unknown;
-  const resolved = registry.resolve(parsed);
-  return resolved.config;
+  return parseImportedCreature(jsonText, registry).bundle.config;
 }

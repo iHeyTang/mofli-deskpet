@@ -9,6 +9,7 @@ import { createSvgRenderer } from "@mofli/core/browser";
 import {
   DESK_PROP_THEMES,
   bloubRig,
+  declarativeAttachments,
   defineDeskSetup,
   deskProps,
   doughSkin,
@@ -22,17 +23,23 @@ import type {
 } from "../types.js";
 import {
   DEFAULT_SETTINGS,
-  buildPetConfig,
   createDeskRegistry,
+  resolveSettingsEngine,
 } from "./presets.js";
 
-const attachmentById = new Map<string, Attachment>(
-  parts.map((entry) => [entry.attachment.id, entry.attachment]),
-);
+const attachmentById = new Map<string, Attachment>([
+  ...parts.map((entry) => [entry.attachment.id, entry.attachment] as const),
+  ...declarativeAttachments
+    .filter((entry) => entry.attachment.mount !== "character.prop")
+    .map((entry) => [entry.attachment.id, entry.attachment] as const),
+]);
 
-const propById = new Map<string, Attachment>(
-  deskProps.map((entry) => [entry.attachment.id, entry.attachment]),
-);
+const propById = new Map<string, Attachment>([
+  ...deskProps.map((entry) => [entry.attachment.id, entry.attachment] as const),
+  ...declarativeAttachments
+    .filter((entry) => entry.attachment.mount === "character.prop")
+    .map((entry) => [entry.attachment.id, entry.attachment] as const),
+]);
 
 const accessoryThumbCache = new Map<string, string>();
 const presetThumbCache = new Map<string, string>();
@@ -285,11 +292,19 @@ export function getPropThumbnailSvg(
 export function getPresetThumbnailSvg(
   preset: CharacterPreset | SavedAppearancePreset,
 ): string {
+  const customBundle =
+    "customBundle" in preset ? (preset.customBundle ?? null) : null;
   const customConfig =
     "customConfig" in preset ? preset.customConfig : null;
-  const sig = customConfig
-    ? `custom:${preset.id}:${JSON.stringify(customConfig.skin?.colors)}:${customConfig.attachments?.length ?? 0}`
-    : `${preset.skinId}|${preset.shape ?? "d"}|${preset.eyeStyle}|${preset.bodyColor}|${preset.attachments.join(",")}`;
+  const designSig = preset.design ? JSON.stringify(preset.design.shapeSpec) : "";
+  const markingSig = preset.markings?.length
+    ? preset.markings.map((m) => m.id).join(",")
+    : "";
+  const sig = customBundle
+    ? `bundle:${preset.id}:${JSON.stringify(customBundle.config.skin?.colors)}:${customBundle.config.attachments?.length ?? 0}`
+    : customConfig
+      ? `custom:${preset.id}:${JSON.stringify(customConfig.skin?.colors)}:${customConfig.attachments?.length ?? 0}`
+      : `${preset.skinId}|${preset.shape ?? "d"}|${designSig}|${markingSig}|${preset.eyeStyle}|${preset.bodyColor}|${preset.attachments.join(",")}`;
 
   const cached = presetThumbCache.get(sig);
   if (cached !== undefined) return cached;
@@ -300,9 +315,27 @@ export function getPresetThumbnailSvg(
   host.append(wrapper);
 
   try {
-    let config: PetConfig;
-    if (customConfig) {
-      config = structuredClone(customConfig);
+    let resolved: ReturnType<typeof resolveSettingsEngine>;
+    if (customBundle) {
+      const cloned = structuredClone(customBundle);
+      if (cloned.config.skin?.variants) {
+        cloned.config.skin.variants = {
+          ...cloned.config.skin.variants,
+          material: "matte",
+          hands: "none",
+        };
+      }
+      resolved = resolveSettingsEngine(
+        {
+          ...DEFAULT_SETTINGS,
+          showPaws: false,
+          customBundle: cloned,
+          customConfig: null,
+        },
+        thumbRegistry,
+      );
+    } else if (customConfig) {
+      const config: PetConfig = structuredClone(customConfig);
       if (config.skin?.variants) {
         config.skin.variants = {
           ...config.skin.variants,
@@ -310,23 +343,40 @@ export function getPresetThumbnailSvg(
           hands: "none",
         };
       }
+      resolved = thumbRegistry.resolve(config);
     } else {
-      config = buildPetConfig({
-        ...DEFAULT_SETTINGS,
-        presetId: preset.id,
-        skinId: preset.skinId,
-        shape: preset.shape,
-        eyeStyle: preset.eyeStyle,
-        bodyColor: preset.bodyColor,
-        material: "matte",
-        showPaws: false,
-        attachments: [...preset.attachments],
-        attachmentParams: preset.attachmentParams ?? {},
-        customConfig: null,
-      });
+      const presetRigConfig =
+        "rigConfig" in preset
+          ? preset.rigConfig
+          : "presetRigConfig" in preset
+            ? preset.presetRigConfig
+            : undefined;
+      resolved = resolveSettingsEngine(
+        {
+          ...DEFAULT_SETTINGS,
+          presetId: preset.id,
+          skinId: preset.skinId,
+          shape: preset.shape,
+          design: preset.design ? structuredClone(preset.design) : null,
+          markings: preset.markings?.length
+            ? structuredClone([...preset.markings])
+            : undefined,
+          presetRigConfig: presetRigConfig
+            ? structuredClone(presetRigConfig)
+            : undefined,
+          eyeStyle: preset.eyeStyle,
+          bodyColor: preset.bodyColor,
+          material: "matte",
+          showPaws: false,
+          attachments: [...preset.attachments],
+          attachmentParams: preset.attachmentParams ?? {},
+          customConfig: null,
+          customBundle: null,
+        },
+        thumbRegistry,
+      );
     }
 
-    const resolved = thumbRegistry.resolve(config);
     const frame = resolved.engine.sample(1, true);
     const composed = composeAttachments(frame, resolved.instances, 1);
 

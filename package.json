@@ -15,8 +15,8 @@
     "tauri:build": "tauri build"
   },
   "dependencies": {
-    "@mofli/core": "^0.4.2",
-    "@mofli/grove": "^0.4.2",
+    "@mofli/core": "^0.5.0",
+    "@mofli/grove": "^0.5.0",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1"

@@ -9,14 +9,49 @@ import {
   OFFICIAL_DOWNLOAD_PAGE_URL,
   saveIgnoredUpdateVersion,
 } from "./bridge/updater.js";
-import { DeskPetController } from "./pet/controller.js";
-import { loadSettings, saveSettings } from "./pet/presets.js";
-import type { AppMetaInfo, DeskSettings } from "./types.js";
-import { DeskWorkshopUI, type WorkshopTab } from "./ui/controls.js";
+import {
+  DeskPetController,
+  type ControllerCallbacks,
+} from "./pet/controller.js";
+import { PetCrowdCoordinator } from "./pet/crowd.js";
+import {
+  MAX_CROWD_PETS,
+  allocateNextBuddySlot,
+  createDefaultBuddyProfile,
+  getPetDisplayName,
+  loadBuddies,
+  loadSettings,
+  mergeSharedGlobalSettings,
+  saveBuddies,
+  saveSettings,
+} from "./pet/presets.js";
+import type {
+  AppMetaInfo,
+  BuddyProfile,
+  BuddyRosterSyncPayload,
+  BuddySettingsSyncPayload,
+  CrowdDirective,
+  CrowdDragSignal,
+  DeskSettings,
+  DesktopWorkArea,
+} from "./types.js";
+import {
+  DeskWorkshopUI,
+  type CrowdRosterItem,
+  type WorkshopTab,
+} from "./ui/controls.js";
 import { PetHoverPill } from "./ui/pet-pill.js";
 
 const AUTO_CHECK_INITIAL_DELAY_MS = 4500;
 const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const BASE_PET_WINDOW_PX = 224;
+
+type CrowdActionPayload =
+  | { action: "add-buddy"; buddy?: BuddyProfile }
+  | { action: "remove-buddy"; petId: string }
+  | { action: "greet" }
+  | { action: "arrange" }
+  | { action: "buddy-ready"; petId: string };
 
 const DEMO_SEQUENCE = [
   "KeyA",
@@ -35,9 +70,30 @@ const DEMO_SEQUENCE = [
   "Enter",
 ];
 
+function buildRosterItems(
+  mainSettings: DeskSettings,
+  buddies: readonly BuddyProfile[],
+): CrowdRosterItem[] {
+  return [
+    {
+      id: "main",
+      name: getPetDisplayName(mainSettings),
+      color: mainSettings.bodyColor,
+      isPrimary: true,
+    },
+    ...buddies.map((b) => ({
+      id: b.id,
+      name: getPetDisplayName(b.settings),
+      color: b.settings.bodyColor,
+      isPrimary: false,
+    })),
+  ];
+}
+
 function createPreviewPet(
   mount: HTMLElement,
   settings: DeskSettings,
+  callbacks: ControllerCallbacks = {},
 ): DeskPetController {
   const stage = document.createElement("div");
   stage.className = "pet-stage workshop-preview-stage";
@@ -48,10 +104,16 @@ function createPreviewPet(
 
   // Preview always uses fixed scale=1 inside its showcase frame so changing
   // desktop pet scale doesn't shrink/clip the studio preview.
-  return new DeskPetController(stage, petHost, {
-    ...settings,
-    scale: 1,
-  });
+  return new DeskPetController(
+    stage,
+    petHost,
+    {
+      ...settings,
+      scale: 1,
+    },
+    callbacks,
+    "preview",
+  );
 }
 
 function createUpdaterController(
@@ -158,7 +220,6 @@ function createUpdaterController(
 
   const runInstallUpdate = async () => {
     if (!pendingUpdate) return;
-    // If automatic in-app update is unsupported, gracefully degrade to opening the domestic download page
     if (pendingUpdate.mode !== "auto" || !pendingUpdate.install) {
       await openDownloadPage(pendingUpdate.downloadUrl || pendingUpdate.websiteUrl);
       return;
@@ -185,7 +246,6 @@ function createUpdaterController(
       });
     } catch (err) {
       const reason = err instanceof Error ? err.message : "自动安装失败";
-      // Degrade seamlessly to manual download mode & open mofli.superun.yun directly for the user
       pendingUpdate = {
         ...target,
         mode: "manual",
@@ -219,8 +279,7 @@ function createUpdaterController(
 
 /**
  * Standalone native Settings Workshop window (?window=settings in Tauri).
- * Completely independent from the pocket desktop pet window so the pet never
- * jumps or loses its corner position, with authentic OS window shadows.
+ * Supports independent per-pet customization + multi-pet squad management.
  */
 async function bootstrapSettingsWindow(
   appRoot: HTMLElement,
@@ -229,29 +288,129 @@ async function bootstrapSettingsWindow(
 ) {
   document.body.classList.add("settings-window");
 
-  let settings: DeskSettings = loadSettings();
+  let mainSettings: DeskSettings = loadSettings();
+  let buddies: BuddyProfile[] = loadBuddies();
+  const requestedPetId = params.get("petId");
+  let activePetId =
+    requestedPetId &&
+    (requestedPetId === "main" || buddies.some((b) => b.id === requestedPetId))
+      ? requestedPetId
+      : "main";
+
   let previewController!: DeskPetController;
   let updater!: ReturnType<typeof createUpdaterController>;
 
-  const applyAndSync = (next: DeskSettings) => {
-    settings = next;
-    saveSettings(settings);
-    previewController.applySettings({ ...settings, scale: 1 });
-    workshop.setSettings(settings);
-    void bridge.syncSettings(settings, "settings");
+  const getActiveSettings = (): DeskSettings => {
+    if (activePetId === "main") return mainSettings;
+    return buddies.find((b) => b.id === activePetId)?.settings ?? mainSettings;
   };
 
-  const workshop = new DeskWorkshopUI(appRoot, settings, "window", {
+  const refreshWorkshopUi = () => {
+    const active = getActiveSettings();
+    previewController.applySettings({ ...active, scale: 1 });
+    workshop.setSettings(active);
+    workshop.setCrowdRoster(
+      buildRosterItems(mainSettings, buddies),
+      activePetId,
+    );
+    workshop.setPropStates(
+      previewController.getPropStates(),
+      previewController.getActivePropStateId(),
+    );
+  };
+
+  const selectPet = (petId: string) => {
+    if (petId !== "main" && !buddies.some((b) => b.id === petId)) {
+      activePetId = "main";
+    } else {
+      activePetId = petId;
+    }
+    refreshWorkshopUi();
+  };
+
+  const applyAndSync = (next: DeskSettings) => {
+    const prevGlobal = mainSettings;
+    const globalChanged =
+      next.scale !== prevGlobal.scale ||
+      next.clickThrough !== prevGlobal.clickThrough ||
+      next.autoCheckUpdates !== prevGlobal.autoCheckUpdates ||
+      next.idleSleepSeconds !== prevGlobal.idleSleepSeconds ||
+      next.autonomousLife !== prevGlobal.autonomousLife ||
+      next.visualCues !== prevGlobal.visualCues ||
+      next.trackGaze !== prevGlobal.trackGaze ||
+      next.gazeStrength !== prevGlobal.gazeStrength ||
+      JSON.stringify(next.savedPresets) !== JSON.stringify(prevGlobal.savedPresets);
+
+    if (activePetId === "main") {
+      mainSettings = next;
+      saveSettings(mainSettings);
+      if (globalChanged && buddies.length > 0) {
+        buddies = buddies.map((b) => ({
+          ...b,
+          settings: mergeSharedGlobalSettings(b.settings, mainSettings),
+        }));
+        saveBuddies(buddies);
+        void bridge.emitCrowdEvent("crowd-roster-sync", {
+          source: "settings",
+          buddies,
+        } satisfies BuddyRosterSyncPayload);
+      }
+      void bridge.syncSettings(mainSettings, "settings");
+    } else {
+      buddies = buddies.map((b) =>
+        b.id === activePetId
+          ? {
+              ...b,
+              name: getPetDisplayName(next),
+              settings: next,
+            }
+          : globalChanged
+            ? {
+                ...b,
+                settings: mergeSharedGlobalSettings(b.settings, next),
+              }
+            : b,
+      );
+      saveBuddies(buddies);
+      void bridge.emitCrowdEvent("crowd-settings-sync", {
+        source: "settings",
+        petId: activePetId,
+        settings: next,
+      } satisfies BuddySettingsSyncPayload);
+
+      if (globalChanged) {
+        mainSettings = mergeSharedGlobalSettings(mainSettings, next);
+        saveSettings(mainSettings);
+        void bridge.syncSettings(mainSettings, "settings");
+        void bridge.emitCrowdEvent("crowd-roster-sync", {
+          source: "settings",
+          buddies,
+        } satisfies BuddyRosterSyncPayload);
+      }
+    }
+
+    refreshWorkshopUi();
+  };
+
+  const workshop = new DeskWorkshopUI(appRoot, getActiveSettings(), "window", {
     onChange(next) {
       applyAndSync(next);
     },
     onImportJson(text) {
-      const imported = previewController.importStudioJson(text);
-      applyAndSync({ ...settings, presetId: "custom", customConfig: imported });
+      const imported = previewController.importCreatureJson(text);
+      const current = getActiveSettings();
+      applyAndSync({
+        ...current,
+        presetId: "custom",
+        customConfig: null,
+        customBundle: imported.bundle,
+      });
+      return { customAttachmentCount: imported.customAttachmentCount };
     },
     onClearCustom() {
       previewController.clearCustomConfig();
-      applyAndSync({ ...settings, customConfig: null });
+      const current = getActiveSettings();
+      applyAndSync({ ...current, customConfig: null, customBundle: null });
     },
     async onRequestPermission() {
       const status = await bridge.requestPermission();
@@ -265,7 +424,7 @@ async function bootstrapSettingsWindow(
     },
     onDemoPrivacy() {
       previewController.triggerPrivacyDemo(3400);
-      void bridge.sendPetCommand("demo-privacy");
+      void bridge.sendPetCommand("demo-privacy", "all");
     },
     onCheckUpdate() {
       void updater.runUpdateCheck(false);
@@ -281,7 +440,74 @@ async function bootstrapSettingsWindow(
     },
     onPetDemo() {
       previewController.petNow("crown");
-      void bridge.sendPetCommand("pet");
+      void bridge.sendPetCommand("pet", activePetId);
+    },
+    onPlayShow() {
+      previewController.playCuteAction();
+      void bridge.sendPetCommand("play-show", activePetId);
+    },
+    onTriggerPropState(stateId) {
+      previewController.triggerPropState(stateId);
+      void bridge.sendPetCommand(`prop-state:${stateId}`, activePetId);
+    },
+    onSelectPet(petId) {
+      selectPet(petId);
+    },
+    onAddBuddy() {
+      if (buddies.length + 1 >= MAX_CROWD_PETS) {
+        workshop.showToast(`最多同时养 ${MAX_CROWD_PETS} 只桌面伙伴`);
+        return;
+      }
+      const slot = allocateNextBuddySlot(buddies);
+      if (!slot) return;
+      const usedPresets = [
+        mainSettings.presetId,
+        ...buddies.map((b) => b.settings.presetId),
+      ];
+      const buddy = createDefaultBuddyProfile(slot, usedPresets, mainSettings);
+      buddies = [...buddies, buddy];
+      saveBuddies(buddies);
+      activePetId = buddy.id;
+      refreshWorkshopUi();
+      void bridge.emitCrowdEvent(
+        "crowd-action",
+        { action: "add-buddy", buddy } satisfies CrowdActionPayload,
+        "main",
+      );
+      workshop.showToast(`新伙伴「${buddy.name}」已来到桌面！`);
+    },
+    onRemoveBuddy(petId) {
+      const removed = buddies.find((b) => b.id === petId);
+      if (!removed) return;
+      buddies = buddies.filter((b) => b.id !== petId);
+      saveBuddies(buddies);
+      if (activePetId === petId) {
+        activePetId = "main";
+      }
+      refreshWorkshopUi();
+      void bridge.emitCrowdEvent(
+        "crowd-action",
+        { action: "remove-buddy", petId } satisfies CrowdActionPayload,
+        "main",
+      );
+      workshop.showToast(`已送「${removed.name}」回家休息`);
+    },
+    onCrowdGreet() {
+      previewController.petNow("crown");
+      void bridge.emitCrowdEvent(
+        "crowd-action",
+        { action: "greet" } satisfies CrowdActionPayload,
+        "main",
+      );
+      workshop.showToast("全员贴贴打招呼！");
+    },
+    onArrangeCrowd() {
+      void bridge.emitCrowdEvent(
+        "crowd-action",
+        { action: "arrange" } satisfies CrowdActionPayload,
+        "main",
+      );
+      workshop.showToast("小伙伴已排排坐好啦");
     },
     onResetPosition() {
       void bridge.resetPosition();
@@ -294,7 +520,16 @@ async function bootstrapSettingsWindow(
     },
   });
 
-  previewController = createPreviewPet(workshop.previewStageMount, settings);
+  previewController = createPreviewPet(
+    workshop.previewStageMount,
+    getActiveSettings(),
+    {
+      onPropStateChange(activeStateId, specs) {
+        workshop.setPropStates(specs, activeStateId);
+      },
+    },
+  );
+  refreshWorkshopUi();
   updater = createUpdaterController(bridge, workshop);
 
   const initialTab = params.get("tab") as WorkshopTab | null;
@@ -307,11 +542,10 @@ async function bootstrapSettingsWindow(
   }
   if (params.get("checkUpdate") === "1") {
     window.setTimeout(() => void updater.runUpdateCheck(false), 260);
-  } else if (settings.autoCheckUpdates) {
+  } else if (mainSettings.autoCheckUpdates) {
     window.setTimeout(() => void updater.runUpdateCheck(true), 600);
   }
 
-  // Feed live global input into the studio preview too while visible
   bridge.onInput((ev) => previewController.feedInput(ev));
   bridge.onPrivacyShield((ev) => {
     previewController.setPrivacyShield(ev.active);
@@ -323,16 +557,66 @@ async function bootstrapSettingsWindow(
   });
 
   bridge.onSettingsSync((incoming) => {
-    settings = incoming;
-    previewController.applySettings({ ...settings, scale: 1 });
-    workshop.setSettings(settings);
+    mainSettings = incoming;
+    if (activePetId === "main") {
+      refreshWorkshopUi();
+    } else {
+      workshop.setCrowdRoster(
+        buildRosterItems(mainSettings, buddies),
+        activePetId,
+      );
+    }
   });
 
+  bridge.onCrowdEvent<BuddyRosterSyncPayload>("crowd-roster-sync", (payload) => {
+    if (payload.source === "settings") return;
+    buddies = payload.buddies;
+    if (activePetId !== "main" && !buddies.some((b) => b.id === activePetId)) {
+      activePetId = "main";
+    }
+    refreshWorkshopUi();
+  });
+
+  bridge.onCrowdEvent<BuddySettingsSyncPayload>(
+    "crowd-settings-sync",
+    (payload) => {
+      if (payload.source === "settings") return;
+      buddies = buddies.map((b) =>
+        b.id === payload.petId
+          ? {
+              ...b,
+              name: getPetDisplayName(payload.settings),
+              settings: payload.settings,
+            }
+          : b,
+      );
+      if (activePetId === payload.petId) {
+        refreshWorkshopUi();
+      } else {
+        workshop.setCrowdRoster(
+          buildRosterItems(mainSettings, buddies),
+          activePetId,
+        );
+      }
+    },
+  );
+
   bridge.onSettingsShown((payload) => {
-    settings = loadSettings();
-    previewController.applySettings({ ...settings, scale: 1 });
+    mainSettings = loadSettings();
+    buddies = loadBuddies();
+    if (
+      payload.petId &&
+      (payload.petId === "main" || buddies.some((b) => b.id === payload.petId))
+    ) {
+      activePetId = payload.petId;
+    } else if (
+      activePetId !== "main" &&
+      !buddies.some((b) => b.id === activePetId)
+    ) {
+      activePetId = "main";
+    }
     previewController.setPaused(false);
-    workshop.setSettings(settings);
+    refreshWorkshopUi();
     if (
       payload.tab === "appearance" ||
       payload.tab === "desk" ||
@@ -343,7 +627,7 @@ async function bootstrapSettingsWindow(
     workshop.playEnterAnimation();
     if (payload.checkUpdate) {
       void updater.runUpdateCheck(false);
-    } else if (settings.autoCheckUpdates) {
+    } else if (mainSettings.autoCheckUpdates) {
       void updater.runUpdateCheck(true);
     }
   });
@@ -365,17 +649,225 @@ async function bootstrapSettingsWindow(
 }
 
 /**
- * Pocket transparent desktop pet window ("main" in Tauri, or full preview in Browser).
+ * Secondary transparent desktop buddy window (?window=pet&petId=pet-1..4 in Tauri).
+ * Independently customizable, shares OS input, and coordinated by "main"'s PetCrowdCoordinator
+ * for multi-sided soft-body squish, billiard collisions, and mutual eye-contact hearts!
  */
-async function bootstrapPetWindow(
+async function bootstrapBuddyPetWindow(
+  appRoot: HTMLElement,
+  bridge: DesktopBridge,
+  petId: string,
+) {
+  const savedBuddies = loadBuddies();
+  const found = savedBuddies.find((b) => b.id === petId);
+  let settings: DeskSettings =
+    found?.settings ??
+    createDefaultBuddyProfile(petId, [], loadSettings()).settings;
+
+  const shell = document.createElement("div");
+  shell.className = "deskpet-shell buddy-shell";
+
+  const stage = document.createElement("div");
+  stage.className = "pet-stage";
+
+  const petHost = document.createElement("div");
+  petHost.className = "mofli-pet-host";
+
+  stage.append(petHost);
+  shell.append(stage);
+  appRoot.append(shell);
+
+  let pill!: PetHoverPill;
+  let dragActive = false;
+  let dragReady = false;
+  let dragInFlight = false;
+  let pendingDrag: { dx: number; dy: number; vxPx: number; vyPx: number } | null =
+    null;
+  let lastKnownPos = { x: 0, y: 0 };
+
+  const sendDragToCoordinator = (signal: CrowdDragSignal) => {
+    void bridge.emitCrowdEvent("crowd-drag", signal, "main").catch(() => {});
+  };
+
+  const flushDrag = () => {
+    if (!dragActive || !dragReady || dragInFlight || !pendingDrag) return;
+    const next = pendingDrag;
+    pendingDrag = null;
+    dragInFlight = true;
+    void bridge
+      .updatePetDrag(next.dx, next.dy, petId)
+      .then((motion) => {
+        if (!dragActive) return;
+        const x = motion.x ?? lastKnownPos.x;
+        const y = motion.y ?? lastKnownPos.y;
+        lastKnownPos = { x, y };
+        sendDragToCoordinator({
+          id: petId,
+          phase: "move",
+          x,
+          y,
+          vxPx: next.vxPx,
+          vyPx: next.vyPx,
+          wallContact: motion.contact,
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        dragInFlight = false;
+        if (dragActive && pendingDrag) {
+          flushDrag();
+        }
+      });
+  };
+
+  const controller = new DeskPetController(
+    stage,
+    petHost,
+    settings,
+    {
+      onSnapshot(_snapshot, mode) {
+        pill?.setMode(mode);
+      },
+      onDragStart() {
+        dragActive = true;
+        dragReady = false;
+        pendingDrag = null;
+        void bridge
+          .beginPetDrag(petId)
+          .then((rect) => {
+            dragReady = true;
+            lastKnownPos = { x: rect.x, y: rect.y };
+            sendDragToCoordinator({
+              id: petId,
+              phase: "start",
+              x: rect.x,
+              y: rect.y,
+              vxPx: 0,
+              vyPx: 0,
+              wallContact: null,
+            });
+            flushDrag();
+          })
+          .catch(() => {
+            dragActive = false;
+          });
+      },
+      onDragMove(dx, dy, vxPx, vyPx) {
+        pendingDrag = { dx, dy, vxPx, vyPx };
+        flushDrag();
+      },
+      onDragEnd(vxPx, vyPx) {
+        dragActive = false;
+        dragReady = false;
+        pendingDrag = null;
+        void bridge.endPetDrag(petId).catch(() => {});
+        sendDragToCoordinator({
+          id: petId,
+          phase: "end",
+          x: lastKnownPos.x,
+          y: lastKnownPos.y,
+          vxPx,
+          vyPx,
+          wallContact: null,
+        });
+      },
+      onContextMenu() {
+        void bridge.openSettingsWindow(undefined, false, petId);
+      },
+    },
+    petId,
+  );
+  controller.setCrowdControlled(true);
+
+  pill = new PetHoverPill(
+    shell,
+    true,
+    {
+      onOpenSettings() {
+        void bridge.openSettingsWindow(undefined, false, petId);
+      },
+      onSleepToggle() {
+        if (controller.getMode() === "sleeping") controller.wakeUp();
+        else controller.triggerSleepNow();
+      },
+      onToggleClickThrough() {},
+      onSimulateKeyBurst() {},
+      onOpenUpdate() {},
+      onDismissUpdate() {},
+      onDismissBuddy() {
+        void bridge.emitCrowdEvent(
+          "crowd-action",
+          { action: "remove-buddy", petId } satisfies CrowdActionPayload,
+          "main",
+        );
+      },
+    },
+    true,
+  );
+
+  bridge.onInput((ev) => controller.feedInput(ev));
+  bridge.onPrivacyShield((ev) => controller.setPrivacyShield(ev.active));
+
+  bridge.onPetCommand((cmd) => {
+    if (cmd === "pet") {
+      controller.petNow("crown");
+    } else if (cmd === "play-show") {
+      controller.playCuteAction();
+    } else if (cmd.startsWith("prop-state:")) {
+      controller.triggerPropState(cmd.slice("prop-state:".length));
+    } else if (cmd === "toggle-sleep") {
+      if (controller.getMode() === "sleeping") controller.wakeUp();
+      else controller.triggerSleepNow();
+    } else if (cmd === "demo-privacy") {
+      controller.triggerPrivacyDemo(3400);
+    }
+  });
+
+  bridge.onCrowdEvent<CrowdDirective>("crowd-directive", (dir) => {
+    if (dir.id !== petId) return;
+    controller.applyCrowdDirective(dir);
+  });
+
+  bridge.onCrowdEvent<BuddySettingsSyncPayload>(
+    "crowd-settings-sync",
+    (payload) => {
+      if (payload.petId !== petId) return;
+      settings = payload.settings;
+      controller.applySettings(settings);
+    },
+  );
+
+  bridge.onCrowdEvent<BuddyRosterSyncPayload>(
+    "crowd-roster-sync",
+    (payload) => {
+      const updated = payload.buddies.find((b) => b.id === petId);
+      if (updated) {
+        settings = updated.settings;
+        controller.applySettings(settings);
+      }
+    },
+  );
+
+  // Notify "main" coordinator that this buddy webview is mounted and ready for crowd directives
+  void bridge
+    .emitCrowdEvent(
+      "crowd-action",
+      { action: "buddy-ready", petId } satisfies CrowdActionPayload,
+      "main",
+    )
+    .catch(() => {});
+}
+
+/**
+ * Primary transparent desktop pet window ("main" in Tauri).
+ * Hosts the authoritative PetCrowdCoordinator for 1..5 desktop pet windows!
+ */
+async function bootstrapMainPetWindow(
   appRoot: HTMLElement,
   bridge: DesktopBridge,
 ) {
-  if (!bridge.isTauri) {
-    document.body.classList.add("browser-preview");
-  }
-
   let settings: DeskSettings = loadSettings();
+  let buddies: BuddyProfile[] = loadBuddies();
 
   const shell = document.createElement("div");
   shell.className = "deskpet-shell";
@@ -391,90 +883,267 @@ async function bootstrapPetWindow(
   appRoot.append(shell);
 
   let pill!: PetHoverPill;
-  let browserModal: DeskWorkshopUI | null = null;
-  let modalPreviewController: DeskPetController | null = null;
-  let browserUpdater: ReturnType<typeof createUpdaterController> | null = null;
 
-  const openSettings = (tab?: WorkshopTab, checkUpdate = false) => {
-    if (bridge.isTauri) {
-      void bridge.openSettingsWindow(tab, checkUpdate);
-    } else if (browserModal) {
-      browserModal.setSettings(settings);
-      modalPreviewController?.applySettings({ ...settings, scale: 1 });
-      modalPreviewController?.setPaused(false);
-      browserModal.openModal(tab);
-      if (checkUpdate) {
-        void browserUpdater?.runUpdateCheck(false);
-      }
+  const initialWorkArea: DesktopWorkArea = await bridge
+    .getDesktopWorkArea()
+    .catch(() => ({ x: 0, y: 28, width: 1440, height: 860 }));
+
+  // Coalesced single-in-flight position sync so macOS WindowServer never queues up
+  let posSyncInFlight = false;
+  let pendingPosUpdates = new Map<string, { id: string; x: number; y: number }>();
+
+  const flushCrowdPositions = () => {
+    if (posSyncInFlight || pendingPosUpdates.size === 0) return;
+    const batch = Array.from(pendingPosUpdates.values());
+    pendingPosUpdates.clear();
+    posSyncInFlight = true;
+    void bridge
+      .syncCrowdPositions(batch)
+      .catch(() => {})
+      .finally(() => {
+        posSyncInFlight = false;
+        if (pendingPosUpdates.size > 0) {
+          flushCrowdPositions();
+        }
+      });
+  };
+
+  let controller!: DeskPetController;
+
+  const crowd = new PetCrowdCoordinator(
+    initialWorkArea,
+    {
+      onPositionsChanged(updates) {
+        for (const u of updates) {
+          pendingPosUpdates.set(u.id, u);
+        }
+        flushCrowdPositions();
+      },
+      onDirective(dir) {
+        if (dir.id === "main") {
+          controller?.applyCrowdDirective(dir);
+        } else {
+          void bridge
+            .emitCrowdEvent("crowd-directive", dir, dir.id)
+            .catch(() => {});
+        }
+      },
+    },
+    { layoutMode: "corner", localPetId: "main" },
+  );
+
+  // Register "main" window's actual desktop rect
+  const initialRects = await bridge.getPetWindowRects().catch(() => []);
+  const mainRect = initialRects.find((r) => r.id === "main");
+  const currentPetSize = Math.round(BASE_PET_WINDOW_PX * settings.scale);
+  crowd.upsertBody(
+    "main",
+    mainRect?.x ?? initialWorkArea.x + initialWorkArea.width - currentPetSize - 18,
+    mainRect?.y ?? initialWorkArea.y + initialWorkArea.height - currentPetSize - 18,
+    mainRect?.size ?? currentPetSize,
+  );
+
+  let dragActive = false;
+  let dragReady = false;
+  let dragInFlight = false;
+  let pendingDrag: { dx: number; dy: number; vxPx: number; vyPx: number } | null =
+    null;
+  let lastMainPos = {
+    x: crowd.getBody("main")?.x ?? 0,
+    y: crowd.getBody("main")?.y ?? 0,
+  };
+
+  const flushTauriDrag = () => {
+    if (!dragActive || !dragReady || dragInFlight || !pendingDrag) return;
+    const next = pendingDrag;
+    pendingDrag = null;
+    dragInFlight = true;
+    void bridge
+      .updatePetDrag(next.dx, next.dy, "main")
+      .then((motion) => {
+        if (!dragActive) return;
+        const x = motion.x ?? lastMainPos.x;
+        const y = motion.y ?? lastMainPos.y;
+        lastMainPos = { x, y };
+        crowd.handleDrag({
+          id: "main",
+          phase: "move",
+          x,
+          y,
+          vxPx: next.vxPx,
+          vyPx: next.vyPx,
+          wallContact: motion.contact,
+        });
+        if (buddies.length === 0) {
+          controller.setEdgeContact(motion.contact);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        dragInFlight = false;
+        if (dragActive && pendingDrag) {
+          flushTauriDrag();
+        }
+      });
+  };
+
+  controller = new DeskPetController(
+    stage,
+    petHost,
+    settings,
+    {
+      onSnapshot(snapshot, mode) {
+        pill?.setMode(mode);
+        bridge.publishTelemetry(snapshot.kpm, snapshot.sessionKeyCount, mode);
+      },
+      onDragStart() {
+        dragActive = true;
+        dragReady = false;
+        pendingDrag = null;
+        void bridge
+          .beginPetDrag("main")
+          .then((rect) => {
+            dragReady = true;
+            lastMainPos = { x: rect.x, y: rect.y };
+            crowd.handleDrag({
+              id: "main",
+              phase: "start",
+              x: rect.x,
+              y: rect.y,
+              vxPx: 0,
+              vyPx: 0,
+              wallContact: null,
+            });
+            flushTauriDrag();
+          })
+          .catch(() => {
+            dragActive = false;
+          });
+      },
+      onDragMove(dx, dy, vxPx, vyPx) {
+        pendingDrag = { dx, dy, vxPx, vyPx };
+        flushTauriDrag();
+      },
+      onDragEnd(vxPx, vyPx) {
+        dragActive = false;
+        dragReady = false;
+        pendingDrag = null;
+        void bridge.endPetDrag("main").catch(() => {});
+        crowd.handleDrag({
+          id: "main",
+          phase: "end",
+          x: lastMainPos.x,
+          y: lastMainPos.y,
+          vxPx,
+          vyPx,
+          wallContact: null,
+        });
+      },
+      onContextMenu() {
+        void bridge.openSettingsWindow(undefined, false, "main");
+      },
+    },
+    "main",
+  );
+
+  const syncCrowdModeFlag = () => {
+    controller.setCrowdControlled(buddies.length > 0);
+  };
+
+  const spawnAndRegisterBuddy = async (buddy: BuddyProfile) => {
+    const wa = await bridge.getDesktopWorkArea().catch(() => crowd.getWorkArea());
+    crowd.setWorkArea(wa);
+    const size = Math.round(BASE_PET_WINDOW_PX * settings.scale);
+    const pos = crowd.computeSpawnPosition(size);
+    // Reserve spot immediately so back-to-back spawns never overlap
+    crowd.upsertBody(buddy.id, pos.x, pos.y, size);
+    const rect = await bridge.spawnBuddyWindow(
+      buddy.id,
+      pos.x,
+      pos.y,
+      settings.scale,
+    );
+    crowd.upsertBody(buddy.id, rect.x, rect.y, rect.size);
+    crowd.nudgeFocus(buddy.id, 2.4);
+    syncCrowdModeFlag();
+    if (settings.clickThrough) {
+      void bridge.setClickThrough(true);
     }
   };
 
-  const controller = new DeskPetController(stage, petHost, settings, {
-    onSnapshot(snapshot, mode) {
-      pill?.setMode(mode);
-      if (bridge.isTauri) {
-        bridge.publishTelemetry(snapshot.kpm, snapshot.sessionKeyCount, mode);
-      } else {
-        browserModal?.updateTelemetry(
-          snapshot.kpm,
-          snapshot.sessionKeyCount,
-          mode,
-        );
+  const addBuddyFromMain = async (provided?: BuddyProfile) => {
+    if (provided) {
+      if (!buddies.some((b) => b.id === provided.id)) {
+        buddies = [...buddies, provided];
+        saveBuddies(buddies);
       }
-    },
-    onStartDrag() {
-      if (bridge.isTauri) {
-        void bridge.startDragging();
-      }
-    },
-    onContextMenu() {
-      openSettings();
-    },
-  });
+      await spawnAndRegisterBuddy(provided);
+      return;
+    }
+    if (buddies.length + 1 >= MAX_CROWD_PETS) {
+      pill.showToast(`最多同时养 ${MAX_CROWD_PETS} 只桌面伙伴`);
+      return;
+    }
+    const slot = allocateNextBuddySlot(buddies);
+    if (!slot) return;
+    const usedPresets = [
+      settings.presetId,
+      ...buddies.map((b) => b.settings.presetId),
+    ];
+    const buddy = createDefaultBuddyProfile(slot, usedPresets, settings);
+    buddies = [...buddies, buddy];
+    saveBuddies(buddies);
+    await spawnAndRegisterBuddy(buddy);
+    void bridge.emitCrowdEvent("crowd-roster-sync", {
+      source: "main",
+      buddies,
+    } satisfies BuddyRosterSyncPayload);
+    pill.showToast(`新伙伴「${buddy.name}」来啦！`);
+  };
 
-  const applySettingsLocal = (next: DeskSettings, broadcastToSettings: boolean) => {
+  const removeBuddyFromMain = async (petId: string) => {
+    const removed = buddies.find((b) => b.id === petId);
+    buddies = buddies.filter((b) => b.id !== petId);
+    saveBuddies(buddies);
+    crowd.removeBody(petId);
+    syncCrowdModeFlag();
+    await bridge.closeBuddyWindow(petId).catch(() => {});
+    void bridge.emitCrowdEvent("crowd-roster-sync", {
+      source: "main",
+      buddies,
+    } satisfies BuddyRosterSyncPayload);
+    if (removed) {
+      pill.showToast(`已送「${removed.name}」回家`);
+    }
+  };
+
+  const applySettingsLocal = (
+    next: DeskSettings,
+    broadcastToSettings: boolean,
+  ) => {
     const scaleChanged = next.scale !== settings.scale;
     const lockChanged = next.clickThrough !== settings.clickThrough;
     settings = next;
     saveSettings(settings);
     controller.applySettings(settings);
     pill?.setClickThrough(settings.clickThrough);
-    browserModal?.setSettings(settings);
-    modalPreviewController?.applySettings({ ...settings, scale: 1 });
 
-    if (scaleChanged && bridge.isTauri) {
-      void bridge.setWindowScale(settings.scale);
+    if (scaleChanged) {
+      void bridge.setWindowScale(settings.scale).then(() => {
+        crowd.updateAllSizes(Math.round(BASE_PET_WINDOW_PX * settings.scale));
+      });
     }
-    if (lockChanged && bridge.isTauri) {
+    if (lockChanged) {
       void bridge.setClickThrough(settings.clickThrough);
     }
-    if (broadcastToSettings && bridge.isTauri) {
+    if (broadcastToSettings) {
       void bridge.syncSettings(settings, "main");
     }
   };
 
-  let demoTimer: number | null = null;
-  const triggerTypingDemo = () => {
-    if (demoTimer !== null) window.clearInterval(demoTimer);
-    let step = 0;
-    demoTimer = window.setInterval(() => {
-      const code = DEMO_SEQUENCE[step];
-      if (!code) {
-        if (demoTimer !== null) window.clearInterval(demoTimer);
-        demoTimer = null;
-        return;
-      }
-      controller.feedInput({ kind: "key_down", code, os: "web" });
-      window.setTimeout(() => {
-        controller.feedInput({ kind: "key_up", code, os: "web" });
-      }, 75);
-      step++;
-    }, 105);
-  };
-
-  pill = new PetHoverPill(shell, bridge.isTauri, {
+  pill = new PetHoverPill(shell, true, {
     onOpenSettings() {
-      openSettings();
+      void bridge.openSettingsWindow(undefined, false, "main");
     },
     onSleepToggle() {
       if (controller.getMode() === "sleeping") controller.wakeUp();
@@ -486,12 +1155,10 @@ async function bootstrapPetWindow(
         true,
       );
     },
-    onSimulateKeyBurst() {
-      triggerTypingDemo();
-    },
+    onSimulateKeyBurst() {},
     onOpenUpdate() {
       pill.setAvailableUpdate(null);
-      openSettings("prefs", true);
+      void bridge.openSettingsWindow("prefs", true, "main");
     },
     onDismissUpdate(version) {
       saveIgnoredUpdateVersion(version);
@@ -501,93 +1168,19 @@ async function bootstrapPetWindow(
   });
   pill.setClickThrough(settings.clickThrough);
 
-  // Browser preview mounts the same two-column Workshop as a smooth centered modal
-  if (!bridge.isTauri) {
-    browserModal = new DeskWorkshopUI(appRoot, settings, "modal", {
-      onChange(next) {
-        applySettingsLocal(next, false);
-      },
-      onImportJson(text) {
-        const imported = controller.importStudioJson(text);
-        applySettingsLocal(
-          { ...settings, presetId: "custom", customConfig: imported },
-          false,
-        );
-      },
-      onClearCustom() {
-        controller.clearCustomConfig();
-        applySettingsLocal({ ...settings, customConfig: null }, false);
-      },
-      async onRequestPermission() {
-        const status = await bridge.requestPermission();
-        browserModal?.setPermission(status);
-      },
-      async onOpenSettings() {
-        await bridge.openInputSettings();
-      },
-      async onToggleAutostart(enabled) {
-        return bridge.setAutostartEnabled(enabled);
-      },
-      onDemoPrivacy() {
-        controller.triggerPrivacyDemo(3400);
-        modalPreviewController?.triggerPrivacyDemo(3400);
-      },
-      onCheckUpdate() {
-        void browserUpdater?.runUpdateCheck(false);
-      },
-      onInstallUpdate() {
-        void browserUpdater?.runInstallUpdate();
-      },
-      onOpenDownloadPage(url) {
-        void browserUpdater?.openDownloadPage(url);
-      },
-      onSkipUpdateVersion(version) {
-        browserUpdater?.skipUpdateVersion(version);
-      },
-      onPetDemo() {
-        controller.petNow("crown");
-        modalPreviewController?.petNow("crown");
-      },
-      onResetPosition() {
-        void bridge.resetPosition();
-      },
-      onClose() {
-        modalPreviewController?.setPaused(true);
-      },
-    });
-    modalPreviewController = createPreviewPet(
-      browserModal.previewStageMount,
-      settings,
-    );
-    modalPreviewController.setPaused(true);
-    browserUpdater = createUpdaterController(
-      bridge,
-      browserModal,
-      (found) => {
-        if (found) pill.setAvailableUpdate(found.version, found.mode);
-        else pill.setAvailableUpdate(null);
-      },
-    );
-    void bridge.getPermission().then((st) => browserModal?.setPermission(st));
-    void bridge
-      .getAutostartEnabled()
-      .then((enabled) => browserModal?.setAutostart(enabled))
-      .catch(() => {});
-
-    const hint = document.createElement("div");
-    hint.className = "browser-hint";
-    hint.textContent =
-      "浏览器预览模式：直接敲击键盘、移动/点击鼠标，或右键打开独立设置工坊";
-    appRoot.append(hint);
+  // Restore saved buddy windows sequentially on startup so each gets a crisp non-overlapping spot!
+  if (buddies.length > 0) {
+    syncCrowdModeFlag();
+    void (async () => {
+      for (const buddy of buddies) {
+        await spawnAndRegisterBuddy(buddy).catch(() => {});
+      }
+    })();
   }
 
-  // Automatic background update check on startup + every 12h (respects autoCheckUpdates & ignored version)
+  // Automatic background update check on startup + every 12h
   const runBackgroundUpdateCheck = async () => {
     if (!settings.autoCheckUpdates) return;
-    if (!bridge.isTauri) {
-      await browserUpdater?.runUpdateCheck(true);
-      return;
-    }
     try {
       const meta = await bridge.getAppMeta();
       const found = await bridge.checkForUpdate(meta);
@@ -609,38 +1202,105 @@ async function bootstrapPetWindow(
           : `发现新版本 v${found.version}，点击前往下载`,
       );
     } catch {
-      // Background checks fail silently so offline launches stay calm
+      // Background checks fail silently
     }
   };
 
-  window.setTimeout(() => void runBackgroundUpdateCheck(), AUTO_CHECK_INITIAL_DELAY_MS);
-  window.setInterval(() => void runBackgroundUpdateCheck(), AUTO_CHECK_INTERVAL_MS);
+  window.setTimeout(
+    () => void runBackgroundUpdateCheck(),
+    AUTO_CHECK_INITIAL_DELAY_MS,
+  );
+  window.setInterval(
+    () => void runBackgroundUpdateCheck(),
+    AUTO_CHECK_INTERVAL_MS,
+  );
 
-  if (bridge.isTauri && settings.scale !== 1) {
+  if (settings.scale !== 1) {
     void bridge.setWindowScale(settings.scale);
   }
 
-  // Feed OS or browser global input events directly into the reactive controller
-  bridge.onInput((ev) => {
-    controller.feedInput(ev);
-    if (browserModal?.isOpen()) {
-      modalPreviewController?.feedInput(ev);
-    }
-  });
+  bridge.onInput((ev) => controller.feedInput(ev));
+  bridge.onPrivacyShield((ev) => controller.setPrivacyShield(ev.active));
 
-  bridge.onPrivacyShield((ev) => {
-    controller.setPrivacyShield(ev.active);
-    modalPreviewController?.setPrivacyShield(ev.active);
-  });
-
-  // Receive live changes pushed from the standalone Settings Workshop window
   bridge.onSettingsSync((incoming) => {
     applySettingsLocal(incoming, false);
+  });
+
+  bridge.onCrowdEvent<CrowdDragSignal>("crowd-drag", (signal) => {
+    crowd.handleDrag(signal);
+  });
+
+  bridge.onCrowdEvent<BuddyRosterSyncPayload>("crowd-roster-sync", (payload) => {
+    if (payload.source === "main") return;
+    buddies = payload.buddies;
+    saveBuddies(buddies);
+    syncCrowdModeFlag();
+  });
+
+  bridge.onCrowdEvent<BuddySettingsSyncPayload>(
+    "crowd-settings-sync",
+    (payload) => {
+      buddies = buddies.map((b) =>
+        b.id === payload.petId
+          ? {
+              ...b,
+              name: getPetDisplayName(payload.settings),
+              settings: payload.settings,
+            }
+          : b,
+      );
+      saveBuddies(buddies);
+    },
+  );
+
+  bridge.onCrowdEvent<CrowdActionPayload>("crowd-action", (payload) => {
+    if (payload.action === "add-buddy") {
+      void addBuddyFromMain(payload.buddy);
+    } else if (payload.action === "remove-buddy") {
+      void removeBuddyFromMain(payload.petId);
+    } else if (payload.action === "greet") {
+      if (buddies.length === 0) {
+        controller.playCuteAction();
+      } else {
+        crowd.triggerGroupGreet();
+      }
+    } else if (payload.action === "arrange") {
+      void bridge
+        .getDesktopWorkArea()
+        .then((wa) => {
+          crowd.setWorkArea(wa);
+          crowd.arrangeLineup();
+        })
+        .catch(() => crowd.arrangeLineup());
+    } else if (payload.action === "buddy-ready") {
+      void bridge.getPetWindowRects().then((rects) => {
+        const rect = rects.find((r) => r.id === payload.petId);
+        if (rect) {
+          crowd.upsertBody(rect.id, rect.x, rect.y, rect.size);
+        }
+        void bridge.emitCrowdEvent(
+          "crowd-directive",
+          {
+            id: payload.petId,
+            impulse: { y: -1.1, squash: -0.35 },
+            react: { intent: "happy", duration: 1.1 },
+            cue: { kind: "heart", count: 2, scale: 0.92, duration: 1.1 },
+          } satisfies CrowdDirective,
+          payload.petId,
+        );
+      });
+    }
   });
 
   bridge.onPetCommand((cmd) => {
     if (cmd === "pet") {
       controller.petNow("crown");
+      crowd.nudgeFocus("main", 1.8);
+    } else if (cmd === "play-show") {
+      controller.playCuteAction();
+      crowd.nudgeFocus("main", 2.2);
+    } else if (cmd.startsWith("prop-state:")) {
+      controller.triggerPropState(cmd.slice("prop-state:".length));
     } else if (cmd === "toggle-sleep") {
       if (controller.getMode() === "sleeping") controller.wakeUp();
       else controller.triggerSleepNow();
@@ -649,7 +1309,6 @@ async function bootstrapPetWindow(
     }
   });
 
-  // Respond to macOS Menu Bar / Windows System Tray commands
   bridge.onTrayAction((action) => {
     if (action === "toggle-click-through") {
       applySettingsLocal(
@@ -674,9 +1333,34 @@ async function bootstrapPetWindow(
         },
         true,
       );
+    } else if (action === "add-buddy") {
+      void addBuddyFromMain();
+    } else if (action === "crowd-greet") {
+      if (buddies.length === 0) {
+        controller.playCuteAction();
+        pill.showToast("再添一只小伙伴就能互相贴贴哦");
+      } else {
+        crowd.triggerGroupGreet();
+      }
+    } else if (action === "reset-position") {
+      void bridge
+        .getDesktopWorkArea()
+        .then((wa) => {
+          crowd.setWorkArea(wa);
+          crowd.arrangeLineup();
+        })
+        .catch(() => crowd.arrangeLineup());
+    } else if (action === "play-show") {
+      controller.playCuteAction();
+      if (buddies.length > 0) {
+        void bridge.sendPetCommand("play-show", "all");
+      }
     } else if (action === "toggle-sleep") {
       if (controller.getMode() === "sleeping") controller.wakeUp();
       else controller.triggerSleepNow();
+      if (buddies.length > 0) {
+        void bridge.sendPetCommand("toggle-sleep", "all");
+      }
     } else if (action === "second-instance") {
       if (controller.getMode() === "sleeping") controller.wakeUp();
       controller.petNow("crown");
@@ -685,17 +1369,671 @@ async function bootstrapPetWindow(
   });
 }
 
+/**
+ * Interactive Browser Multi-Pet Playground (!bridge.isTauri).
+ * Uses the exact same PetCrowdCoordinator so multi-pet soft-body squish, billiard
+ * collisions, mutual eye-contact hearts, and per-pet Workshop editing work seamlessly!
+ */
+async function bootstrapBrowserPlayground(
+  appRoot: HTMLElement,
+  bridge: DesktopBridge,
+) {
+  document.body.classList.add("browser-preview");
+
+  let mainSettings: DeskSettings = loadSettings();
+  let buddies: BuddyProfile[] = loadBuddies();
+  let activePetId = "main";
+
+  const playground = document.createElement("div");
+  playground.className = "crowd-stage";
+  appRoot.append(playground);
+
+  interface BrowserPetSlot {
+    id: string;
+    shell: HTMLDivElement;
+    controller: DeskPetController;
+    pill: PetHoverPill;
+    pos: { x: number; y: number };
+    dragStart: { x: number; y: number };
+  }
+
+  const petSlots = new Map<string, BrowserPetSlot>();
+
+  let browserModal!: DeskWorkshopUI;
+  let modalPreviewController!: DeskPetController;
+  let browserUpdater!: ReturnType<typeof createUpdaterController>;
+
+  const getPetSize = () => Math.round(BASE_PET_WINDOW_PX * mainSettings.scale);
+
+  const getSettingsFor = (petId: string): DeskSettings => {
+    if (petId === "main") return mainSettings;
+    return buddies.find((b) => b.id === petId)?.settings ?? mainSettings;
+  };
+
+  const applySlotTransform = (slot: BrowserPetSlot) => {
+    slot.shell.style.transform = `translate3d(${slot.pos.x.toFixed(1)}px, ${slot.pos.y.toFixed(1)}px, 0)`;
+  };
+
+  const crowd = new PetCrowdCoordinator(
+    { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+    {
+      onPositionsChanged(updates) {
+        for (const u of updates) {
+          const slot = petSlots.get(u.id);
+          if (!slot) continue;
+          slot.pos.x = u.x;
+          slot.pos.y = u.y;
+          applySlotTransform(slot);
+        }
+      },
+      onDirective(dir) {
+        const slot = petSlots.get(dir.id);
+        slot?.controller.applyCrowdDirective(dir);
+      },
+    },
+    { layoutMode: "center" },
+  );
+
+  // Floating calm top-center Crowd Toolbar for instant one-click multi-pet play in browser preview
+  const crowdDock = document.createElement("div");
+  crowdDock.className = "browser-crowd-dock";
+  const dockCount = document.createElement("span");
+  dockCount.className = "browser-dock-count";
+  const dockAddBtn = document.createElement("button");
+  dockAddBtn.type = "button";
+  dockAddBtn.className = "browser-dock-btn primary";
+  dockAddBtn.dataset.dockAdd = "true";
+  dockAddBtn.textContent = "+ 添伙伴";
+  const dockGreetBtn = document.createElement("button");
+  dockGreetBtn.type = "button";
+  dockGreetBtn.className = "browser-dock-btn";
+  dockGreetBtn.dataset.dockGreet = "true";
+  dockGreetBtn.textContent = "贴贴打招呼";
+  const dockArrangeBtn = document.createElement("button");
+  dockArrangeBtn.type = "button";
+  dockArrangeBtn.className = "browser-dock-btn";
+  dockArrangeBtn.dataset.dockArrange = "true";
+  dockArrangeBtn.textContent = "排排坐";
+  const dockWorkshopBtn = document.createElement("button");
+  dockWorkshopBtn.type = "button";
+  dockWorkshopBtn.className = "browser-dock-btn";
+  dockWorkshopBtn.dataset.dockWorkshop = "true";
+  dockWorkshopBtn.textContent = "桌宠工坊";
+  crowdDock.append(
+    dockCount,
+    dockAddBtn,
+    dockGreetBtn,
+    dockArrangeBtn,
+    dockWorkshopBtn,
+  );
+  appRoot.append(crowdDock);
+
+  const syncDockAndRoster = () => {
+    const total = 1 + buddies.length;
+    dockCount.textContent = `桌面伙伴 ${total}/${MAX_CROWD_PETS}`;
+    dockAddBtn.disabled = total >= MAX_CROWD_PETS;
+    dockGreetBtn.hidden = total < 2;
+    dockArrangeBtn.hidden = total < 2;
+    const isCrowd = total >= 2;
+    for (const slot of petSlots.values()) {
+      slot.controller.setCrowdControlled(isCrowd);
+    }
+    browserModal?.setCrowdRoster(
+      buildRosterItems(mainSettings, buddies),
+      activePetId,
+    );
+  };
+
+  let demoTimer: number | null = null;
+  const triggerTypingDemo = () => {
+    if (demoTimer !== null) window.clearInterval(demoTimer);
+    let step = 0;
+    demoTimer = window.setInterval(() => {
+      const code = DEMO_SEQUENCE[step];
+      if (!code) {
+        if (demoTimer !== null) window.clearInterval(demoTimer);
+        demoTimer = null;
+        return;
+      }
+      for (const slot of petSlots.values()) {
+        slot.controller.feedInput({ kind: "key_down", code, os: "web" });
+      }
+      window.setTimeout(() => {
+        for (const slot of petSlots.values()) {
+          slot.controller.feedInput({ kind: "key_up", code, os: "web" });
+        }
+      }, 75);
+      step++;
+    }, 105);
+  };
+
+  const openSettingsFor = (
+    petId: string,
+    tab?: WorkshopTab,
+    checkUpdate = false,
+  ) => {
+    activePetId =
+      petId === "main" || buddies.some((b) => b.id === petId) ? petId : "main";
+    const active = getSettingsFor(activePetId);
+    browserModal.setSettings(active);
+    browserModal.setCrowdRoster(
+      buildRosterItems(mainSettings, buddies),
+      activePetId,
+    );
+    modalPreviewController.applySettings({ ...active, scale: 1 });
+    modalPreviewController.setPaused(false);
+    browserModal.setPropStates(
+      modalPreviewController.getPropStates(),
+      modalPreviewController.getActivePropStateId(),
+    );
+    browserModal.openModal(tab);
+    if (checkUpdate) {
+      void browserUpdater.runUpdateCheck(false);
+    }
+  };
+
+  const computeBrowserEdgeContact = (
+    rawX: number,
+    rawY: number,
+    size: number,
+  ) => {
+    const overhangX = Math.max(18, Math.min(38, size * 0.14));
+    const overhangTop = Math.max(14, Math.min(32, size * 0.11));
+    const overhangBottom = Math.max(10, Math.min(24, size * 0.08));
+    const minX = -overhangX;
+    const maxX = Math.max(minX, window.innerWidth - size + overhangX);
+    const minY = -overhangTop;
+    const maxY = Math.max(minY, window.innerHeight - size + overhangBottom);
+
+    const cx = Math.max(minX, Math.min(maxX, rawX));
+    const cy = Math.max(minY, Math.min(maxY, rawY));
+    let nx = 0;
+    let ny = 0;
+    let maxDepth = 0;
+    if (rawX < minX + 6) {
+      const d = Math.min(0.92, 0.16 + Math.max(0, minX - rawX) / 52);
+      nx -= d;
+      maxDepth = Math.max(maxDepth, d);
+    } else if (rawX > maxX - 6) {
+      const d = Math.min(0.92, 0.16 + Math.max(0, rawX - maxX) / 52);
+      nx += d;
+      maxDepth = Math.max(maxDepth, d);
+    }
+    if (rawY < minY + 6) {
+      const d = Math.min(0.92, 0.16 + Math.max(0, minY - rawY) / 52);
+      ny -= d;
+      maxDepth = Math.max(maxDepth, d);
+    } else if (rawY > maxY - 6) {
+      const d = Math.min(0.92, 0.16 + Math.max(0, rawY - maxY) / 52);
+      ny += d;
+      maxDepth = Math.max(maxDepth, d);
+    }
+    const len = Math.hypot(nx, ny);
+    return {
+      x: cx,
+      y: cy,
+      contact:
+        maxDepth > 0.02 && len > 1e-4
+          ? { nx: nx / len, ny: ny / len, depth: maxDepth }
+          : null,
+    };
+  };
+
+  const removeBrowserBuddy = (petId: string) => {
+    const slot = petSlots.get(petId);
+    const removed = buddies.find((b) => b.id === petId);
+    if (slot) {
+      slot.controller.destroy();
+      slot.shell.remove();
+      petSlots.delete(petId);
+    }
+    crowd.removeBody(petId);
+    buddies = buddies.filter((b) => b.id !== petId);
+    saveBuddies(buddies);
+    if (activePetId === petId) {
+      activePetId = "main";
+      const active = getSettingsFor("main");
+      browserModal?.setSettings(active);
+      modalPreviewController?.applySettings({ ...active, scale: 1 });
+    }
+    syncDockAndRoster();
+    if (removed) {
+      petSlots.get("main")?.pill.showToast(`已送「${removed.name}」回家`);
+      browserModal?.showToast(`已送「${removed.name}」回家`);
+    }
+  };
+
+  const mountBrowserPet = (
+    petId: string,
+    petSettings: DeskSettings,
+    isBuddy: boolean,
+  ) => {
+    const size = getPetSize();
+    const spawn = crowd.computeSpawnPosition(size);
+    const shell = document.createElement("div");
+    shell.className = `deskpet-shell crowd-pet-shell${isBuddy ? " buddy-shell" : ""}`;
+    shell.dataset.petId = petId;
+    shell.style.width = `${size}px`;
+    shell.style.height = `${size}px`;
+
+    const stage = document.createElement("div");
+    stage.className = "pet-stage";
+    const petHost = document.createElement("div");
+    petHost.className = "mofli-pet-host";
+    stage.append(petHost);
+    shell.append(stage);
+    playground.append(shell);
+
+    const slot: BrowserPetSlot = {
+      id: petId,
+      shell,
+      controller: null as unknown as DeskPetController,
+      pill: null as unknown as PetHoverPill,
+      pos: { x: spawn.x, y: spawn.y },
+      dragStart: { x: spawn.x, y: spawn.y },
+    };
+    applySlotTransform(slot);
+    crowd.upsertBody(petId, spawn.x, spawn.y, size);
+
+    slot.controller = new DeskPetController(
+      stage,
+      petHost,
+      petSettings,
+      {
+        onSnapshot(snapshot, mode) {
+          slot.pill?.setMode(mode);
+          if (petId === activePetId) {
+            browserModal?.updateTelemetry(
+              snapshot.kpm,
+              snapshot.sessionKeyCount,
+              mode,
+            );
+          }
+        },
+        onDragStart() {
+          slot.dragStart = { ...slot.pos };
+          shell.style.zIndex = "6";
+          crowd.handleDrag({
+            id: petId,
+            phase: "start",
+            x: slot.pos.x,
+            y: slot.pos.y,
+            vxPx: 0,
+            vyPx: 0,
+            wallContact: null,
+          });
+        },
+        onDragMove(dx, dy, vxPx, vyPx) {
+          const curSize = getPetSize();
+          const res = computeBrowserEdgeContact(
+            slot.dragStart.x + dx,
+            slot.dragStart.y + dy,
+            curSize,
+          );
+          slot.pos.x = res.x;
+          slot.pos.y = res.y;
+          applySlotTransform(slot);
+          crowd.handleDrag({
+            id: petId,
+            phase: "move",
+            x: res.x,
+            y: res.y,
+            vxPx,
+            vyPx,
+            wallContact: res.contact,
+          });
+          if (petSlots.size === 1) {
+            slot.controller.setEdgeContact(res.contact);
+          }
+        },
+        onDragEnd(vxPx, vyPx) {
+          shell.style.zIndex = "";
+          crowd.handleDrag({
+            id: petId,
+            phase: "end",
+            x: slot.pos.x,
+            y: slot.pos.y,
+            vxPx,
+            vyPx,
+            wallContact: null,
+          });
+        },
+        onContextMenu() {
+          openSettingsFor(petId);
+        },
+      },
+      petId,
+    );
+
+    slot.pill = new PetHoverPill(
+      shell,
+      false,
+      {
+        onOpenSettings() {
+          openSettingsFor(petId);
+        },
+        onSleepToggle() {
+          if (slot.controller.getMode() === "sleeping") slot.controller.wakeUp();
+          else slot.controller.triggerSleepNow();
+        },
+        onToggleClickThrough() {},
+        onSimulateKeyBurst() {
+          triggerTypingDemo();
+        },
+        onOpenUpdate() {
+          slot.pill.setAvailableUpdate(null);
+          openSettingsFor("main", "prefs", true);
+        },
+        onDismissUpdate(version) {
+          saveIgnoredUpdateVersion(version);
+          slot.pill.showToast(`已暂时忽略 v${version}`);
+        },
+        onDismissBuddy: isBuddy ? () => removeBrowserBuddy(petId) : undefined,
+      },
+      isBuddy,
+    );
+
+    petSlots.set(petId, slot);
+    return slot;
+  };
+
+  const addBrowserBuddy = () => {
+    if (1 + buddies.length >= MAX_CROWD_PETS) {
+      browserModal?.showToast(`最多同时养 ${MAX_CROWD_PETS} 只桌面伙伴`);
+      petSlots.get("main")?.pill.showToast(`最多同时养 ${MAX_CROWD_PETS} 只伙伴`);
+      return;
+    }
+    const slotId = allocateNextBuddySlot(buddies);
+    if (!slotId) return;
+    const usedPresets = [
+      mainSettings.presetId,
+      ...buddies.map((b) => b.settings.presetId),
+    ];
+    const buddy = createDefaultBuddyProfile(slotId, usedPresets, mainSettings);
+    buddies = [...buddies, buddy];
+    saveBuddies(buddies);
+    const mounted = mountBrowserPet(buddy.id, buddy.settings, true);
+    mounted.controller.applyCrowdDirective({
+      id: buddy.id,
+      impulse: { y: -1.15, squash: -0.36 },
+      react: { intent: "happy", duration: 1.1 },
+      cue: { kind: "heart", count: 2, scale: 0.94, duration: 1.1 },
+    });
+    crowd.nudgeFocus(buddy.id, 2.4);
+    activePetId = buddy.id;
+    syncDockAndRoster();
+    if (browserModal.isOpen()) {
+      browserModal.setSettings(buddy.settings);
+      modalPreviewController.applySettings({ ...buddy.settings, scale: 1 });
+      browserModal.setPropStates(
+        modalPreviewController.getPropStates(),
+        modalPreviewController.getActivePropStateId(),
+      );
+      browserModal.showToast(`新伙伴「${buddy.name}」已加入舞台！`);
+    } else {
+      mounted.pill.showToast(`新伙伴「${buddy.name}」来啦！`);
+    }
+  };
+
+  const applyBrowserSettings = (next: DeskSettings) => {
+    const prevGlobal = mainSettings;
+    const scaleChanged = next.scale !== prevGlobal.scale;
+    const globalChanged =
+      scaleChanged ||
+      next.clickThrough !== prevGlobal.clickThrough ||
+      next.autoCheckUpdates !== prevGlobal.autoCheckUpdates ||
+      next.idleSleepSeconds !== prevGlobal.idleSleepSeconds ||
+      next.autonomousLife !== prevGlobal.autonomousLife ||
+      next.visualCues !== prevGlobal.visualCues ||
+      next.trackGaze !== prevGlobal.trackGaze ||
+      next.gazeStrength !== prevGlobal.gazeStrength ||
+      JSON.stringify(next.savedPresets) !== JSON.stringify(prevGlobal.savedPresets);
+
+    if (activePetId === "main") {
+      mainSettings = next;
+      saveSettings(mainSettings);
+      petSlots.get("main")?.controller.applySettings(mainSettings);
+      if (globalChanged && buddies.length > 0) {
+        buddies = buddies.map((b) => {
+          const merged = mergeSharedGlobalSettings(b.settings, mainSettings);
+          petSlots.get(b.id)?.controller.applySettings(merged);
+          return { ...b, settings: merged };
+        });
+        saveBuddies(buddies);
+      }
+    } else {
+      buddies = buddies.map((b) => {
+        if (b.id === activePetId) {
+          petSlots.get(b.id)?.controller.applySettings(next);
+          return { ...b, name: getPetDisplayName(next), settings: next };
+        }
+        if (globalChanged) {
+          const merged = mergeSharedGlobalSettings(b.settings, next);
+          petSlots.get(b.id)?.controller.applySettings(merged);
+          return { ...b, settings: merged };
+        }
+        return b;
+      });
+      saveBuddies(buddies);
+      if (globalChanged) {
+        mainSettings = mergeSharedGlobalSettings(mainSettings, next);
+        saveSettings(mainSettings);
+        petSlots.get("main")?.controller.applySettings(mainSettings);
+      }
+    }
+
+    if (scaleChanged) {
+      const size = getPetSize();
+      for (const slot of petSlots.values()) {
+        slot.shell.style.width = `${size}px`;
+        slot.shell.style.height = `${size}px`;
+      }
+      crowd.updateAllSizes(size);
+    }
+
+    const active = getSettingsFor(activePetId);
+    browserModal.setSettings(active);
+    modalPreviewController.applySettings({ ...active, scale: 1 });
+    syncDockAndRoster();
+  };
+
+  browserModal = new DeskWorkshopUI(appRoot, mainSettings, "modal", {
+    onChange(next) {
+      applyBrowserSettings(next);
+    },
+    onImportJson(text) {
+      const targetSlot = petSlots.get(activePetId) ?? petSlots.get("main")!;
+      const imported = targetSlot.controller.importCreatureJson(text);
+      const current = getSettingsFor(activePetId);
+      applyBrowserSettings({
+        ...current,
+        presetId: "custom",
+        customConfig: null,
+        customBundle: imported.bundle,
+      });
+      return { customAttachmentCount: imported.customAttachmentCount };
+    },
+    onClearCustom() {
+      const targetSlot = petSlots.get(activePetId) ?? petSlots.get("main")!;
+      targetSlot.controller.clearCustomConfig();
+      const current = getSettingsFor(activePetId);
+      applyBrowserSettings({ ...current, customConfig: null, customBundle: null });
+    },
+    async onRequestPermission() {
+      const status = await bridge.requestPermission();
+      browserModal.setPermission(status);
+    },
+    async onOpenSettings() {
+      await bridge.openInputSettings();
+    },
+    async onToggleAutostart(enabled) {
+      return bridge.setAutostartEnabled(enabled);
+    },
+    onDemoPrivacy() {
+      for (const slot of petSlots.values()) {
+        slot.controller.triggerPrivacyDemo(3400);
+      }
+      modalPreviewController.triggerPrivacyDemo(3400);
+    },
+    onCheckUpdate() {
+      void browserUpdater.runUpdateCheck(false);
+    },
+    onInstallUpdate() {
+      void browserUpdater.runInstallUpdate();
+    },
+    onOpenDownloadPage(url) {
+      void browserUpdater.openDownloadPage(url);
+    },
+    onSkipUpdateVersion(version) {
+      browserUpdater.skipUpdateVersion(version);
+    },
+    onPetDemo() {
+      petSlots.get(activePetId)?.controller.petNow("crown");
+      modalPreviewController.petNow("crown");
+    },
+    onPlayShow() {
+      petSlots.get(activePetId)?.controller.playCuteAction();
+      modalPreviewController.playCuteAction();
+    },
+    onTriggerPropState(stateId) {
+      petSlots.get(activePetId)?.controller.triggerPropState(stateId);
+      modalPreviewController.triggerPropState(stateId);
+    },
+    onSelectPet(petId) {
+      activePetId =
+        petId === "main" || buddies.some((b) => b.id === petId) ? petId : "main";
+      const active = getSettingsFor(activePetId);
+      browserModal.setSettings(active);
+      modalPreviewController.applySettings({ ...active, scale: 1 });
+      browserModal.setPropStates(
+        modalPreviewController.getPropStates(),
+        modalPreviewController.getActivePropStateId(),
+      );
+      syncDockAndRoster();
+    },
+    onAddBuddy() {
+      addBrowserBuddy();
+    },
+    onRemoveBuddy(petId) {
+      removeBrowserBuddy(petId);
+    },
+    onCrowdGreet() {
+      crowd.triggerGroupGreet();
+      modalPreviewController.petNow("crown");
+      browserModal.showToast("全员贴贴打招呼！");
+    },
+    onArrangeCrowd() {
+      crowd.arrangeLineup();
+      browserModal.showToast("小伙伴已排排坐好啦");
+    },
+    onResetPosition() {
+      crowd.arrangeLineup();
+    },
+    onClose() {
+      modalPreviewController.setPaused(true);
+    },
+  });
+
+  modalPreviewController = createPreviewPet(
+    browserModal.previewStageMount,
+    mainSettings,
+    {
+      onPropStateChange(activeStateId, specs) {
+        browserModal.setPropStates(specs, activeStateId);
+      },
+    },
+  );
+  browserModal.setPropStates(
+    modalPreviewController.getPropStates(),
+    modalPreviewController.getActivePropStateId(),
+  );
+  modalPreviewController.setPaused(true);
+
+  browserUpdater = createUpdaterController(bridge, browserModal, (found) => {
+    const mainPill = petSlots.get("main")?.pill;
+    if (found) mainPill?.setAvailableUpdate(found.version, found.mode);
+    else mainPill?.setAvailableUpdate(null);
+  });
+
+  void bridge.getPermission().then((st) => browserModal.setPermission(st));
+  void bridge
+    .getAutostartEnabled()
+    .then((enabled) => browserModal.setAutostart(enabled))
+    .catch(() => {});
+
+  // Mount main pet + any saved buddies cleanly centered
+  mountBrowserPet("main", mainSettings, false);
+  for (const buddy of buddies) {
+    mountBrowserPet(buddy.id, buddy.settings, true);
+  }
+  crowd.arrangeLineup();
+  syncDockAndRoster();
+
+  dockAddBtn.addEventListener("click", () => addBrowserBuddy());
+  dockGreetBtn.addEventListener("click", () => crowd.triggerGroupGreet());
+  dockArrangeBtn.addEventListener("click", () => crowd.arrangeLineup());
+  dockWorkshopBtn.addEventListener("click", () => openSettingsFor(activePetId));
+
+  const hint = document.createElement("div");
+  hint.className = "browser-hint";
+  hint.textContent =
+    "浏览器多宠预览：点击「+ 添伙伴」体验贴贴揉捏、桌球碰撞与对视爱心，右键任意桌宠打开独立工坊";
+  appRoot.append(hint);
+
+  window.addEventListener("resize", () => {
+    crowd.setWorkArea({
+      x: 0,
+      y: 0,
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    crowd.updateAllSizes(getPetSize());
+  });
+
+  bridge.onInput((ev) => {
+    for (const slot of petSlots.values()) {
+      slot.controller.feedInput(ev);
+    }
+    if (browserModal.isOpen()) {
+      modalPreviewController.feedInput(ev);
+    }
+  });
+
+  bridge.onPrivacyShield((ev) => {
+    for (const slot of petSlots.values()) {
+      slot.controller.setPrivacyShield(ev.active);
+    }
+    modalPreviewController.setPrivacyShield(ev.active);
+  });
+
+  if (mainSettings.autoCheckUpdates) {
+    window.setTimeout(
+      () => void browserUpdater.runUpdateCheck(true),
+      AUTO_CHECK_INITIAL_DELAY_MS,
+    );
+  }
+}
+
 async function bootstrap() {
   const appRoot = document.getElementById("app");
   if (!appRoot) throw new Error("Missing #app container");
 
   const bridge = await createDesktopBridge();
   const params = new URLSearchParams(window.location.search);
+  const windowParam = params.get("window");
 
-  if (params.get("window") === "settings" || bridge.windowLabel === "settings") {
+  if (windowParam === "settings" || bridge.windowLabel === "settings") {
     await bootstrapSettingsWindow(appRoot, bridge, params);
+  } else if (
+    bridge.isTauri &&
+    (windowParam === "pet" || bridge.windowLabel.startsWith("pet-"))
+  ) {
+    const petId = params.get("petId") || bridge.windowLabel;
+    await bootstrapBuddyPetWindow(appRoot, bridge, petId);
+  } else if (bridge.isTauri) {
+    await bootstrapMainPetWindow(appRoot, bridge);
   } else {
-    await bootstrapPetWindow(appRoot, bridge);
+    await bootstrapBrowserPlayground(appRoot, bridge);
   }
 }
 

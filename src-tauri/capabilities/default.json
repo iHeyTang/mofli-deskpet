@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for Mofli Deskpet pet overlay and standalone settings window",
-  "windows": ["main", "settings"],
+  "description": "Default capabilities for Mofli Deskpet pet overlays and standalone settings window",
+  "windows": ["main", "settings", "pet-1", "pet-2", "pet-3", "pet-4"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

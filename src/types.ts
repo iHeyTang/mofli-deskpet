@@ -1,6 +1,21 @@
-import type { PetConfig } from "@mofli/core";
-import type { DeskPropThemeId } from "@mofli/grove";
+import type {
+  BodyContactSignal,
+  CreatureBundle,
+  CueSignal,
+  PetConfig,
+  PhysicsImpulse,
+  RigConfig,
+  SemanticIntent,
+  SurfaceMark,
+} from "@mofli/core";
+import type { BloubContourSpec, DeskPropThemeId } from "@mofli/grove";
 import type { BodyMaterial } from "@mofli/grove/rigs/bloub";
+
+export interface DeclarativeContourDesign {
+  version: 1;
+  motion: "mellow" | "spry" | "steady" | "classic";
+  shapeSpec: BloubContourSpec;
+}
 
 export type BaseSkinId =
   | "mofli-dough"
@@ -22,7 +37,9 @@ export type DeskPropId =
   | "prop-mug"
   | "prop-mic"
   | "prop-muyu"
-  | "prop-camera";
+  | "prop-camera"
+  | "prop-boba"
+  | "prop-magic-wand";
 
 export type AttachmentParamMap = Record<string, Record<string, number>>;
 
@@ -36,7 +53,11 @@ export interface SavedAppearancePreset {
   material: BodyMaterial;
   attachments: string[];
   attachmentParams?: AttachmentParamMap;
+  design?: DeclarativeContourDesign | null;
+  markings?: SurfaceMark[];
+  presetRigConfig?: RigConfig;
   customConfig: PetConfig | null;
+  customBundle?: CreatureBundle | null;
   createdAt: number;
 }
 
@@ -45,10 +66,16 @@ export interface DeskSettings {
   skinId: BaseSkinId;
   /** Optional override for Bloub rig body contour (0..10), null uses skin's default */
   shape: number | null;
+  /** Optional Mofli 0.5.0 declarative contour design (cloud, onigiri, toast, ghost, cat-mochi, star, etc.) */
+  design?: DeclarativeContourDesign | null;
+  /** Optional 3D-projected surface markings clipped inside body silhouette */
+  markings?: SurfaceMark[];
+  /** Optional preset-specific rigConfig face/proportion overrides */
+  presetRigConfig?: RigConfig;
   eyeStyle: EyeStyle;
   material: BodyMaterial;
   bodyColor: string;
-  /** Active interactive stage prop on `character.prop` (11 official Mofli 0.4.0 props or "none") */
+  /** Active interactive stage prop on `character.prop` (13 official Mofli 0.5.0 props or "none") */
   propId: DeskPropId;
   /** Visual theme for the mechanical keyboard + mouse workstation */
   deskTheme: DeskPropThemeId;
@@ -58,12 +85,16 @@ export interface DeskSettings {
   showKeyboard: boolean;
   /** Mouse visibility when `propId === "desk-workstation"` */
   showMouse: boolean;
-  /** Enable Mofli 0.4.0 native 3D articulated paws (`variants.hands = "paws"`) */
+  /** Enable Mofli native 3D articulated paws (`variants.hands = "paws"`) */
   showPaws: boolean;
   /** Show sculpted floating keycap popups on keyboard / laptop props */
   showKeyLabels: boolean;
   trackGaze: boolean;
   gazeStrength: number;
+  /** Enable Mofli 0.5.0 autonomous life (idle glancing, spontaneous prop micro-moments & choreography) */
+  autonomousLife: boolean;
+  /** Enable Mofli 0.5.0 vector transient cues (hearts, notes, +1 merit badges, milestones, sparkles) */
+  visualCues: boolean;
   scale: number;
   idleSleepSeconds: number;
   clickThrough: boolean;
@@ -75,8 +106,85 @@ export interface DeskSettings {
   attachmentParams?: AttachmentParamMap;
   /** Optional imported PetConfig JSON exported from @mofli/studio */
   customConfig: PetConfig | null;
+  /** Optional imported Mofli 0.5.0 pure-JSON CreatureBundle (with inline custom accessories/props) */
+  customBundle?: CreatureBundle | null;
   /** User-saved custom appearance presets */
   savedPresets: SavedAppearancePreset[];
+}
+
+export interface WindowMotionEvent {
+  /** Current clamped logical window top-left X (when returned by Tauri host) */
+  x?: number;
+  /** Current clamped logical window top-left Y (when returned by Tauri host) */
+  y?: number;
+  /** Normalized horizontal window drag velocity */
+  vx: number;
+  /** Normalized vertical window drag velocity */
+  vy: number;
+  /** Soft-body contact pressure when resting/pressed against a screen edge */
+  contact: BodyContactSignal | null;
+}
+
+export interface DesktopWorkArea {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CrowdWindowRect {
+  id: string;
+  x: number;
+  y: number;
+  size: number;
+}
+
+export interface BuddyProfile {
+  id: string;
+  name: string;
+  settings: DeskSettings;
+}
+
+export interface CrowdDragSignal {
+  id: string;
+  phase: "start" | "move" | "end";
+  x: number;
+  y: number;
+  vxPx: number;
+  vyPx: number;
+  wallContact?: BodyContactSignal | null;
+}
+
+export interface CrowdDirective {
+  id: string;
+  /** Simultaneous multi-sided soft-body contacts (sandwich squish!) */
+  contacts?: BodyContactSignal[];
+  /** Autonomous peer-peeking or group-huddle normalized look target */
+  gaze?: {
+    x: number;
+    y: number;
+    priority?: boolean;
+  } | null;
+  /** One-shot jelly physics impulse (collision, bounce, eye-contact hop) */
+  impulse?: PhysicsImpulse;
+  /** One-shot expression reaction (e.g. mutual eye-contact happy spark) */
+  react?: {
+    intent: SemanticIntent;
+    duration?: number;
+  };
+  /** One-shot transient visual cue (heart, sparkle, burst, star) */
+  cue?: CueSignal;
+}
+
+export interface BuddyRosterSyncPayload {
+  source: string;
+  buddies: BuddyProfile[];
+}
+
+export interface BuddySettingsSyncPayload {
+  source: string;
+  petId: string;
+  settings: DeskSettings;
 }
 
 export type GlobalInputEvent =
@@ -100,6 +208,13 @@ export type GlobalInputEvent =
       /** Cursor position relative to pet window center (-1..1, clamped) */
       relX: number;
       relY: number;
+      /** Optional logical desktop cursor X (for accurate per-buddy gaze in multi-pet mode) */
+      cursorX?: number;
+      /** Optional logical desktop cursor Y (for accurate per-buddy gaze in multi-pet mode) */
+      cursorY?: number;
+      /** Optional browser viewport clientX/clientY */
+      clientX?: number;
+      clientY?: number;
     }
   | {
       kind: "mouse_down";
@@ -159,6 +274,10 @@ export interface CharacterPreset {
   group: "cat" | "mofli";
   skinId: BaseSkinId;
   shape: number | null;
+  design?: DeclarativeContourDesign;
+  markings?: readonly SurfaceMark[];
+  rigConfig?: RigConfig;
+  recommendedPropId?: DeskPropId;
   eyeStyle: EyeStyle;
   bodyColor: string;
   paperColor: string;

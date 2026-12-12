@@ -38,6 +38,10 @@ pub enum GlobalInputPayload {
         rel_x: f64,
         #[serde(rename = "relY")]
         rel_y: f64,
+        #[serde(rename = "cursorX")]
+        cursor_x: f64,
+        #[serde(rename = "cursorY")]
+        cursor_y: f64,
     },
     MouseDown {
         button: &'static str,
@@ -265,6 +269,8 @@ mod platform {
                 screen_y,
                 rel_x,
                 rel_y,
+                cursor_x: loc.x,
+                cursor_y: loc.y,
             },
         );
     }
@@ -702,8 +708,15 @@ mod platform {
                                 let vh = (GetSystemMetrics(SM_CYVIRTUALSCREEN) as f64).max(1.0);
                                 let sx = (((ms.pt.x as f64 - vx) / vw) * 2.0 - 1.0).clamp(-1.0, 1.0);
                                 let sy = (((ms.pt.y as f64 - vy) / vh) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                                let scale = app
+                                    .get_webview_window("main")
+                                    .and_then(|w| w.scale_factor().ok())
+                                    .unwrap_or(1.0)
+                                    .max(0.5);
+                                let logical_cx = ms.pt.x as f64 / scale;
+                                let logical_cy = ms.pt.y as f64 / scale;
                                 let (rx, ry) =
-                                    compute_relative_gaze(app, ms.pt.x as f64, ms.pt.y as f64, vw, vh);
+                                    compute_relative_gaze(app, logical_cx, logical_cy, vw / scale, vh / scale);
                                 emit_input(
                                     app,
                                     GlobalInputPayload::MouseMove {
@@ -711,6 +724,8 @@ mod platform {
                                         screen_y: sy,
                                         rel_x: rx,
                                         rel_y: ry,
+                                        cursor_x: logical_cx,
+                                        cursor_y: logical_cy,
                                     },
                                 );
                             }

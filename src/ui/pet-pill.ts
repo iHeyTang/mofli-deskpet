@@ -5,6 +5,7 @@ const PILL_ICONS = {
   unlock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.8"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 4.8-.9"/></svg>`,
   lock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.8"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9"/></svg>`,
   keyboard: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="3.8" width="12.4" height="8.4" rx="2"/><path d="M4.4 6.5h.6M7 6.5h.6M9.6 6.5h.6M11.6 6.5h.2M4.4 9.3h7.2"/></svg>`,
+  close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
 } as const;
 
 type PillIcon = keyof typeof PILL_ICONS;
@@ -23,6 +24,7 @@ export interface PetPillCallbacks {
   onSimulateKeyBurst(): void;
   onOpenUpdate(): void;
   onDismissUpdate(version: string): void;
+  onDismissBuddy?: () => void;
 }
 
 /**
@@ -45,6 +47,7 @@ export class PetHoverPill {
     parent: HTMLElement,
     isTauri: boolean,
     callbacks: PetPillCallbacks,
+    isBuddy = false,
   ) {
     this.callbacks = callbacks;
     this.root = document.createElement("div");
@@ -66,7 +69,13 @@ export class PetHoverPill {
     );
 
     pill.append(this.settingsBtn, this.sleepBtn);
-    if (isTauri) {
+    if (isBuddy && callbacks.onDismissBuddy) {
+      const dismissBtn = this.makeBtn("close", "送回", () =>
+        callbacks.onDismissBuddy?.(),
+      );
+      dismissBtn.classList.add("pill-btn-danger");
+      pill.append(dismissBtn);
+    } else if (isTauri) {
       pill.append(this.lockBtn);
     } else {
       pill.append(

@@ -54,9 +54,7 @@ body,
 body.browser-preview,
 body.browser-preview #app {
   background: radial-gradient(circle at 50% 35%, #fcfaf5 0%, #ede7da 100%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  position: relative;
 }
 
 /* Dedicated standalone Settings Workshop window fills the native OS frame cleanly */
@@ -65,8 +63,15 @@ body.settings-window {
 }
 
 /* ==========================================================================
-   Pocket Desktop Pet Window ("main")
+   Pocket Desktop Pet Window ("main" & "pet-1".."pet-4") + Browser Crowd Stage
    ========================================================================== */
+.crowd-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
 .deskpet-shell {
   position: relative;
   width: 100%;
@@ -76,23 +81,27 @@ body.settings-window {
   justify-content: center;
 }
 
-body.browser-preview .deskpet-shell {
-  width: 340px;
-  height: 340px;
+.crowd-pet-shell {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 224px;
+  height: 224px;
+  will-change: transform;
+  z-index: 2;
+}
+
+.crowd-pet-shell:hover {
+  z-index: 5;
 }
 
 .pet-stage {
   position: relative;
-  width: 240px;
-  height: 240px;
+  width: calc(174px * var(--pet-scale, 1));
+  height: calc(174px * var(--pet-scale, 1));
+  margin-top: 18px;
   flex-shrink: 0;
   cursor: grab;
-  transform: scale(calc(0.72 * var(--pet-scale, 1)));
-  transform-origin: center center;
-}
-
-body.browser-preview .deskpet-shell .pet-stage {
-  transform: scale(calc(1.12 * var(--pet-scale, 1)));
 }
 
 .pet-stage:active {
@@ -155,10 +164,18 @@ body.browser-preview .deskpet-shell .pet-stage {
     transform 160ms ease;
 }
 
-.deskpet-shell:hover .hover-pill,
-body.browser-preview .hover-pill {
+.deskpet-shell:hover .hover-pill {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+}
+
+.pill-btn-danger:hover {
+  background: rgba(196, 74, 58, 0.12);
+  color: #b64030;
+}
+
+.pill-btn-danger:hover .ui-icon {
+  color: #b64030;
 }
 
 .pill-btn {
@@ -417,11 +434,17 @@ body.browser-preview .hover-pill {
 .workshop-sidebar {
   background: var(--paper-rail);
   border-right: 1px solid var(--border);
-  padding: 0 16px 16px;
+  padding: 0 16px 14px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 9px;
   min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.workshop-sidebar::-webkit-scrollbar {
+  display: none;
 }
 
 .sidebar-drag-head {
@@ -468,7 +491,7 @@ body.browser-preview .hover-pill {
 
 .studio-stage-card {
   position: relative;
-  height: 254px;
+  height: 204px;
   border-radius: 18px;
   background-color: #fcfaf5;
   background-image: radial-gradient(
@@ -492,12 +515,13 @@ body.browser-preview .hover-pill {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding-bottom: 16px;
+  padding-bottom: 14px;
 }
 
 .pet-stage.workshop-preview-stage {
-  transform: scale(0.92);
-  transform-origin: center center;
+  width: 176px;
+  height: 176px;
+  margin-top: 6px;
   cursor: pointer;
 }
 
@@ -1144,11 +1168,15 @@ body.browser-preview .hover-pill {
   box-shadow: 0 1px 4px rgba(55, 102, 76, 0.28);
 }
 
-/* 4x3 clean grid for all 12 body contours (no horizontal scrolling!) */
+/* 4x3 clean grid for classic body contours & 3x2 grid for Mofli 0.5 declarative contours */
 .shape-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 5px;
+}
+
+.shape-grid.decl-shape-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .shape-chip {
@@ -1302,6 +1330,34 @@ body.browser-preview .hover-pill {
   flex-direction: column;
   gap: 6px;
   margin-bottom: 10px;
+}
+
+.prop-state-block {
+  margin-bottom: 8px;
+}
+
+.prop-state-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.prop-state-tip {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.prop-state-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.prop-state-chip {
+  flex: 1 1 0;
+  min-width: 72px;
+  padding: 5.5px 10px;
 }
 
 .desk-theme-row {
@@ -1899,4 +1955,279 @@ body.browser-preview .hover-pill {
   z-index: 60;
   pointer-events: none;
   animation: panel-enter 160ms ease-out;
+}
+
+/* ==========================================================================
+   Multi-Pet Crowd Roster Card (Workshop Sidebar) & Browser Crowd Dock
+   ========================================================================== */
+.crowd-roster-card {
+  background: rgba(255, 253, 248, 0.78);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.crowd-roster-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.crowd-roster-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.crowd-roster-title .ui-icon {
+  width: 13px;
+  height: 13px;
+  color: var(--fern);
+}
+
+.crowd-count-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: rgba(34, 31, 27, 0.06);
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.crowd-add-btn {
+  appearance: none;
+  border: 1px solid rgba(55, 102, 76, 0.28);
+  background: var(--fern-soft);
+  color: var(--fern);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  transition:
+    background 130ms ease,
+    border-color 130ms ease,
+    transform 120ms ease;
+}
+
+.crowd-add-btn .ui-icon {
+  width: 11px;
+  height: 11px;
+}
+
+.crowd-add-btn:hover:not(:disabled) {
+  background: var(--fern);
+  border-color: var(--fern);
+  color: #fffdf8;
+}
+
+.crowd-add-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.crowd-pet-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.crowd-pet-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  max-width: 100%;
+  transition:
+    border-color 130ms ease,
+    background 130ms ease,
+    box-shadow 130ms ease;
+}
+
+.crowd-pet-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.crowd-pet-chip.active {
+  background: var(--fern-soft);
+  border-color: rgba(55, 102, 76, 0.42);
+  box-shadow: 0 1px 4px rgba(55, 102, 76, 0.14);
+}
+
+.crowd-pet-chip-select {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 3px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.crowd-pet-chip.active .crowd-pet-chip-select {
+  color: var(--fern);
+  font-weight: 600;
+}
+
+.crowd-pet-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 1px solid rgba(34, 31, 27, 0.18);
+}
+
+.crowd-pet-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 76px;
+}
+
+.crowd-pet-remove {
+  appearance: none;
+  border: none;
+  border-left: 1px solid rgba(34, 31, 27, 0.08);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 6px 3px 5px;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.crowd-pet-remove:hover {
+  background: rgba(196, 74, 58, 0.12);
+  color: #b64030;
+}
+
+.crowd-group-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.crowd-mini-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--ink);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 4.5px 7px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.crowd-mini-btn .ui-icon {
+  width: 11px;
+  height: 11px;
+  color: var(--fern);
+}
+
+.crowd-mini-btn:hover {
+  background: var(--fern-soft);
+  border-color: rgba(55, 102, 76, 0.32);
+  color: var(--fern);
+}
+
+/* Browser multi-pet floating dock (only shown in browser preview mode) */
+.browser-crowd-dock {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 12px;
+  border-radius: 999px;
+  background: rgba(251, 249, 244, 0.92);
+  border: 1px solid var(--border);
+  box-shadow:
+    0 8px 24px rgba(24, 20, 14, 0.1),
+    0 1px 3px rgba(24, 20, 14, 0.06);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  z-index: 20;
+}
+
+.browser-dock-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding-right: 4px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.browser-dock-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 130ms ease,
+    border-color 130ms ease,
+    color 130ms ease;
+}
+
+.browser-dock-btn:hover:not(:disabled) {
+  background: var(--fern-soft);
+  border-color: rgba(55, 102, 76, 0.34);
+  color: var(--fern);
+}
+
+.browser-dock-btn.primary {
+  background: var(--fern);
+  border-color: var(--fern);
+  color: #fffdf8;
+}
+
+.browser-dock-btn.primary:hover:not(:disabled) {
+  background: var(--fern-bright);
+  border-color: var(--fern-bright);
+  color: #fffdf8;
+}
+
+.browser-dock-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
