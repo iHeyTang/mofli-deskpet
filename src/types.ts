@@ -1,11 +1,14 @@
 import type {
   BodyContactSignal,
+  BodyLocomotionSignal,
   CreatureBundle,
   CueSignal,
+  HopSignal,
   PetConfig,
   PhysicsImpulse,
   RigConfig,
   SemanticIntent,
+  SkinSurfaceStyle,
   SurfaceMark,
 } from "@mofli/core";
 import type { BloubContourSpec, DeskPropThemeId } from "@mofli/grove";
@@ -23,7 +26,7 @@ export type BaseSkinId =
   | "mofli-stone"
   | "bloub-reference";
 
-export type EyeStyle = "solid" | "socket";
+export type EyeStyle = "solid" | "socket" | "none";
 
 export type DeskPropId =
   | "none"
@@ -39,9 +42,11 @@ export type DeskPropId =
   | "prop-muyu"
   | "prop-camera"
   | "prop-boba"
-  | "prop-magic-wand";
+  | "prop-magic-wand"
+  | (string & {});
 
 export type AttachmentParamMap = Record<string, Record<string, number>>;
+export type AttachmentColorMap = Record<string, string>;
 
 export interface SavedAppearancePreset {
   id: string;
@@ -51,8 +56,10 @@ export interface SavedAppearancePreset {
   eyeStyle: EyeStyle;
   bodyColor: string;
   material: BodyMaterial;
+  surfaceStyle?: SkinSurfaceStyle | null;
   attachments: string[];
   attachmentParams?: AttachmentParamMap;
+  attachmentColors?: AttachmentColorMap;
   design?: DeclarativeContourDesign | null;
   markings?: SurfaceMark[];
   presetRigConfig?: RigConfig;
@@ -75,6 +82,8 @@ export interface DeskSettings {
   eyeStyle: EyeStyle;
   material: BodyMaterial;
   bodyColor: string;
+  /** Optional Mofli 0.6.0 declarative multi-stop body gradient & parametric material sliders */
+  surfaceStyle?: SkinSurfaceStyle | null;
   /** Active interactive stage prop on `character.prop` (13 official Mofli 0.5.0 props or "none") */
   propId: DeskPropId;
   /** Visual theme for the mechanical keyboard + mouse workstation */
@@ -104,6 +113,8 @@ export interface DeskSettings {
   attachments: string[];
   /** Optional per-attachment parameter overrides (e.g. monocle/glasses size) */
   attachmentParams?: AttachmentParamMap;
+  /** Optional per-attachment semantic accent color overrides (e.g. custom eyes / ribbons / tails) */
+  attachmentColors?: AttachmentColorMap;
   /** Optional imported PetConfig JSON exported from @mofli/studio */
   customConfig: PetConfig | null;
   /** Optional imported Mofli 0.5.0 pure-JSON CreatureBundle (with inline custom accessories/props) */
@@ -167,6 +178,10 @@ export interface CrowdDirective {
   } | null;
   /** One-shot jelly physics impulse (collision, bounce, eye-contact hop) */
   impulse?: PhysicsImpulse;
+  /** One-shot Mofli 0.6.0 active parabolic hop (crouch -> airborne -> land squash) */
+  hop?: HopSignal;
+  /** Active host-driven locomotion state */
+  locomotion?: BodyLocomotionSignal | null;
   /** One-shot expression reaction (e.g. mutual eye-contact happy spark) */
   react?: {
     intent: SemanticIntent;
@@ -251,15 +266,32 @@ export type UpdateState =
   | {
       kind: "available";
       version: string;
-      mode: "auto" | "manual";
+      mode: "auto" | "installer" | "manual";
       body?: string;
       releaseUrl: string;
       downloadUrl: string;
       websiteUrl: string;
+      installerUrl?: string;
       assetName?: string;
+      assetSizeBytes?: number;
+      mirrored?: boolean;
       fallbackReason?: string;
     }
-  | { kind: "downloading"; version: string; progress: number }
+  | {
+      kind: "downloading";
+      version: string;
+      progress: number;
+      stage?: "downloading" | "verifying" | "opening";
+    }
+  | {
+      kind: "downloaded";
+      version: string;
+      fileName: string;
+      filePath: string;
+      verifiedSha256: boolean;
+      reusedExisting: boolean;
+      downloadUrl: string;
+    }
   | {
       kind: "error";
       message: string;
@@ -280,6 +312,8 @@ export interface CharacterPreset {
   recommendedPropId?: DeskPropId;
   eyeStyle: EyeStyle;
   bodyColor: string;
+  surfaceStyle?: SkinSurfaceStyle;
+  attachmentColors?: AttachmentColorMap;
   paperColor: string;
   material: BodyMaterial;
   attachments: readonly string[];

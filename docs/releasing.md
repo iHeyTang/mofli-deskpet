@@ -1,6 +1,13 @@
 # Release & Signing Guide (Maintainers)
 
-本文档面向项目维护者，记录签名自动更新与 GitHub Releases 自动化发版流程。
+本文档面向项目维护者，记录外部服务域名集中配置、签名自动更新与 GitHub Releases 自动化发版流程。
+
+## 0. 外部服务 Host 统一配置
+
+客户端所有对外域名（官网地址、Superun 云服务接口、安装包镜像 CDN 白名单、兜底源）统一维护在根目录的 **`config/hosts.json`**，前端（`src/config/hosts.ts`）与 Rust 原生层（`src-tauri/src/hosts.rs`）共同读取该文件：
+
+- 修改域名、切换独立部署环境（调整 `cloud.functionEnvPrefix`，生产默认 `prod-`，预览为 `""`）或更换 CDN 域名时，只需修改 `config/hosts.json`。
+- 本地开发调试可通过环境变量临时覆盖：`VITE_MOFLI_WEBSITE_ORIGIN`、`VITE_MOFLI_CLOUD_ORIGIN`、`VITE_MOFLI_CLOUD_ENV_PREFIX`（Rust 编译期同样支持同名或去掉 `VITE_` 前缀的环境变量）。
 
 ## 1. 开启客户端签名自动更新（一次性配置）
 

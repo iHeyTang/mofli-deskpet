@@ -9,6 +9,7 @@ import { createSvgRenderer } from "@mofli/core/browser";
 import {
   DESK_PROP_THEMES,
   bloubRig,
+  customEyes,
   declarativeAttachments,
   defineDeskSetup,
   deskProps,
@@ -26,8 +27,13 @@ import {
   createDeskRegistry,
   resolveSettingsEngine,
 } from "./presets.js";
+import {
+  compileSyncedVaultAttachment,
+  findSyncedVaultAttachment,
+} from "./vault.js";
 
 const attachmentById = new Map<string, Attachment>([
+  ...customEyes.map((entry) => [entry.attachment.id, entry.attachment] as const),
   ...parts.map((entry) => [entry.attachment.id, entry.attachment] as const),
   ...declarativeAttachments
     .filter((entry) => entry.attachment.mount !== "character.prop")
@@ -66,7 +72,18 @@ export function getAccessoryThumbnailSvg(attachmentId: string): string {
   const cached = accessoryThumbCache.get(attachmentId);
   if (cached !== undefined) return cached;
 
-  const attachment = attachmentById.get(attachmentId);
+  let attachment = attachmentById.get(attachmentId);
+  if (!attachment) {
+    const synced = findSyncedVaultAttachment(attachmentId);
+    if (synced && synced.kind === "accessory") {
+      attachment =
+        synced.mode === "declarative"
+          ? (compileSyncedVaultAttachment(synced) ?? undefined)
+          : synced.builtinId
+            ? attachmentById.get(synced.builtinId)
+            : undefined;
+    }
+  }
   if (!attachment) return "";
 
   const host = getMeasureHost();
@@ -119,7 +136,7 @@ export function getAccessoryThumbnailSvg(attachmentId: string): string {
           [attachment.mount]: neutral[attachment.mount]!,
         };
       }
-      if (attachment.mount !== "head.eyes") {
+      if (attachment.mount !== "head.eyes" && attachment.mount !== "face.eyes") {
         const members = frame.mounts?.[attachment.mount]?.members;
         if (members) {
           const values = Object.values(members);
@@ -148,7 +165,21 @@ export function getAccessoryThumbnailSvg(attachmentId: string): string {
       mounted.shapes = mounted.shapes.filter((s) =>
         s.id.startsWith("attachment-preview-"),
       );
-      if (attachment.mount === "character.orbit") {
+      if (attachment.mount === "face.eyes") {
+        // Soft warm dark face disc so light highlights, LED glow & white kaomoji lines pop clearly
+        mounted.shapes.unshift({
+          id: "eyes-preview-backdrop",
+          kind: "ellipse",
+          attrs: {
+            cx: 0,
+            cy: -4,
+            rx: 68,
+            ry: 46,
+            fill: "#2f2b27",
+            opacity: 0.92,
+          },
+        });
+      } else if (attachment.mount === "character.orbit") {
         mounted.shapes.unshift({
           id: "orbit-preview-guide",
           kind: "ellipse",
@@ -238,7 +269,7 @@ export function getPropThumbnailSvg(
         );
       }
     } else {
-      const attachment =
+      let attachment =
         propId === "desk-workstation"
           ? defineDeskSetup({
               id: "desk-workstation",
@@ -246,6 +277,17 @@ export function getPropThumbnailSvg(
               floatingKeys: false,
             })
           : propById.get(propId);
+      if (!attachment) {
+        const synced = findSyncedVaultAttachment(propId);
+        if (synced && synced.kind === "prop") {
+          attachment =
+            synced.mode === "declarative"
+              ? (compileSyncedVaultAttachment(synced) ?? undefined)
+              : synced.builtinId
+                ? propById.get(synced.builtinId)
+                : undefined;
+        }
+      }
       if (!attachment) {
         renderer.destroy();
         return "";
@@ -300,11 +342,17 @@ export function getPresetThumbnailSvg(
   const markingSig = preset.markings?.length
     ? preset.markings.map((m) => m.id).join(",")
     : "";
+  const surfaceSig = preset.surfaceStyle
+    ? JSON.stringify(preset.surfaceStyle)
+    : "";
+  const colorSig = preset.attachmentColors
+    ? JSON.stringify(preset.attachmentColors)
+    : "";
   const sig = customBundle
-    ? `bundle:${preset.id}:${JSON.stringify(customBundle.config.skin?.colors)}:${customBundle.config.attachments?.length ?? 0}`
+    ? `bundle:${preset.id}:${JSON.stringify(customBundle.config.skin?.colors)}:${JSON.stringify(customBundle.config.skin?.surface ?? null)}:${customBundle.config.attachments?.length ?? 0}`
     : customConfig
-      ? `custom:${preset.id}:${JSON.stringify(customConfig.skin?.colors)}:${customConfig.attachments?.length ?? 0}`
-      : `${preset.skinId}|${preset.shape ?? "d"}|${designSig}|${markingSig}|${preset.eyeStyle}|${preset.bodyColor}|${preset.attachments.join(",")}`;
+      ? `custom:${preset.id}:${JSON.stringify(customConfig.skin?.colors)}:${JSON.stringify(customConfig.skin?.surface ?? null)}:${customConfig.attachments?.length ?? 0}`
+      : `${preset.skinId}|${preset.shape ?? "d"}|${designSig}|${markingSig}|${surfaceSig}|${colorSig}|${preset.eyeStyle}|${preset.bodyColor}|${preset.attachments.join(",")}`;
 
   const cached = presetThumbCache.get(sig);
   if (cached !== undefined) return cached;
@@ -366,10 +414,14 @@ export function getPresetThumbnailSvg(
             : undefined,
           eyeStyle: preset.eyeStyle,
           bodyColor: preset.bodyColor,
+          surfaceStyle: preset.surfaceStyle
+            ? structuredClone(preset.surfaceStyle)
+            : null,
           material: "matte",
           showPaws: false,
           attachments: [...preset.attachments],
           attachmentParams: preset.attachmentParams ?? {},
+          attachmentColors: preset.attachmentColors ?? {},
           customConfig: null,
           customBundle: null,
         },

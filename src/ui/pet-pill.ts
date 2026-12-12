@@ -1,10 +1,5 @@
 const PILL_ICONS = {
   settings: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>`,
-  moon: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 9.8A5.2 5.2 0 1 1 6.2 3.2a4.1 4.1 0 0 0 6.6 6.6Z"/></svg>`,
-  sun: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 2v1.3M8 12.7V14M2 8h1.3M12.7 8H14M3.8 3.8l.9.9M11.3 11.3l.9.9M12.2 3.8l-.9.9M4.7 11.3l-.9.9"/></svg>`,
-  unlock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.8"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 4.8-.9"/></svg>`,
-  lock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.2" width="9" height="6.3" rx="1.8"/><path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9"/></svg>`,
-  keyboard: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="3.8" width="12.4" height="8.4" rx="2"/><path d="M4.4 6.5h.6M7 6.5h.6M9.6 6.5h.6M11.6 6.5h.2M4.4 9.3h7.2"/></svg>`,
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
 } as const;
 
@@ -19,6 +14,7 @@ function makeIcon(name: PillIcon): HTMLSpanElement {
 
 export interface PetPillCallbacks {
   onOpenSettings(): void;
+  onToggleQuickActions?: () => void;
   onSleepToggle(): void;
   onToggleClickThrough(): void;
   onSimulateKeyBurst(): void;
@@ -28,62 +24,59 @@ export interface PetPillCallbacks {
 }
 
 /**
- * Lightweight centered hover pill, subtle update badge, and toast for the pocket desktop pet window.
- * Settings itself lives in a dedicated standalone Workshop window.
+ * Minimal bottom-centered hover pill ("设置"), subtle update badge, and toast
+ * for the pocket desktop pet window. Visibility is managed explicitly in JS
+ * (pointerenter/leave + window blur + global cursor bounds check) so it never
+ * gets stuck visible on macOS/Windows when another window opens and takes focus.
  */
 export class PetHoverPill {
   readonly root: HTMLDivElement;
+  private parentEl: HTMLElement;
+  private pillEl: HTMLDivElement;
   private settingsBtn: HTMLButtonElement;
-  private sleepBtn: HTMLButtonElement;
-  private lockBtn: HTMLButtonElement;
   private updateBadge: HTMLDivElement;
   private updateBadgeText: HTMLSpanElement;
   private statusToast: HTMLDivElement;
   private toastTimer: number | null = null;
   private availableVersion: string | null = null;
   private callbacks: PetPillCallbacks;
+  private visible = false;
+  private suppressHoverUntil = 0;
+  private lastLocalPointerAt = 0;
+  private lastGlobalCursor: { x: number; y: number } | null = null;
 
   constructor(
     parent: HTMLElement,
-    isTauri: boolean,
+    _isTauri: boolean,
     callbacks: PetPillCallbacks,
     isBuddy = false,
   ) {
+    this.parentEl = parent;
     this.callbacks = callbacks;
     this.root = document.createElement("div");
     this.root.className = "desk-ui-root";
     this.root.setAttribute("data-ui-interactive", "true");
 
-    const pill = document.createElement("div");
-    pill.className = "hover-pill";
-    pill.setAttribute("data-ui-interactive", "true");
+    this.pillEl = document.createElement("div");
+    this.pillEl.className = "hover-pill";
+    this.pillEl.setAttribute("data-ui-interactive", "true");
 
-    this.settingsBtn = this.makeBtn("settings", "设置", () =>
-      callbacks.onOpenSettings(),
-    );
-    this.sleepBtn = this.makeBtn("moon", "打盹", () =>
-      callbacks.onSleepToggle(),
-    );
-    this.lockBtn = this.makeBtn("unlock", "穿透", () =>
-      callbacks.onToggleClickThrough(),
-    );
+    this.settingsBtn = this.makeBtn("settings", "设置", () => {
+      this.hideImmediately(450);
+      callbacks.onOpenSettings();
+    });
 
-    pill.append(this.settingsBtn, this.sleepBtn);
+    this.pillEl.append(this.settingsBtn);
     if (isBuddy && callbacks.onDismissBuddy) {
-      const dismissBtn = this.makeBtn("close", "送回", () =>
-        callbacks.onDismissBuddy?.(),
-      );
+      const dismissBtn = this.makeBtn("close", "送回", () => {
+        this.hideImmediately(450);
+        callbacks.onDismissBuddy?.();
+      });
       dismissBtn.classList.add("pill-btn-danger");
-      pill.append(dismissBtn);
-    } else if (isTauri) {
-      pill.append(this.lockBtn);
-    } else {
-      pill.append(
-        this.makeBtn("keyboard", "试打字", () => callbacks.onSimulateKeyBurst()),
-      );
+      this.pillEl.append(dismissBtn);
     }
 
-    // Subtle clickable update badge at bottom edge when a new release is detected automatically
+    // Subtle clickable update badge when a new release is detected automatically
     this.updateBadge = document.createElement("div");
     this.updateBadge.className = "pet-update-badge";
     this.updateBadge.setAttribute("data-ui-interactive", "true");
@@ -98,6 +91,7 @@ export class PetHoverPill {
     openBtn.append(dot, this.updateBadgeText);
     openBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      this.hideImmediately(450);
       this.callbacks.onOpenUpdate();
     });
 
@@ -119,8 +113,69 @@ export class PetHoverPill {
     this.statusToast.className = "status-toast";
     this.statusToast.hidden = true;
 
-    this.root.append(pill, this.updateBadge, this.statusToast);
+    this.root.append(this.pillEl, this.updateBadge, this.statusToast);
     parent.append(this.root);
+
+    this.bindHoverLifecycle();
+  }
+
+  private bindHoverLifecycle() {
+    const show = () => {
+      this.lastLocalPointerAt = performance.now();
+      if (Date.now() < this.suppressHoverUntil) return;
+      this.setVisible(true);
+    };
+    const hide = () => {
+      this.lastLocalPointerAt = 0;
+      this.setVisible(false);
+    };
+
+    this.parentEl.addEventListener("pointerenter", show);
+    this.parentEl.addEventListener("pointermove", show);
+    this.parentEl.addEventListener("pointerleave", hide);
+
+    window.addEventListener("blur", hide);
+    window.addEventListener("mouseout", (e) => {
+      if (!e.relatedTarget) hide();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) hide();
+    });
+  }
+
+  private setVisible(next: boolean) {
+    if (this.visible === next) return;
+    this.visible = next;
+    this.pillEl.classList.toggle("is-visible", next);
+  }
+
+  hideImmediately(suppressMs = 350) {
+    this.suppressHoverUntil = Date.now() + suppressMs;
+    this.setVisible(false);
+  }
+
+  /**
+   * Called on global OS mouse_move events in Tauri so the hover pill hides reliably
+   * even when another window (like Settings Workshop) steals focus and suppresses
+   * WebKit's native pointerleave event.
+   *
+   * Never compares against window.screenX/screenY (which can disagree with macOS
+   * CGEventGetLocation on frameless transparent WKWebViews and cause 60Hz flicker).
+   * Instead, if the global cursor keeps moving while our own WebView has stopped
+   * receiving local pointermove events for >220ms, the cursor is unambiguously outside.
+   */
+  checkGlobalCursor(cursorX?: number, cursorY?: number) {
+    if (typeof cursorX !== "number" || typeof cursorY !== "number") return;
+    const prev = this.lastGlobalCursor;
+    this.lastGlobalCursor = { x: cursorX, y: cursorY };
+
+    if (!this.visible) return;
+    if (performance.now() - this.lastLocalPointerAt < 220) return;
+
+    const movedPx = prev ? Math.hypot(cursorX - prev.x, cursorY - prev.y) : 0;
+    if (movedPx >= 4) {
+      this.setVisible(false);
+    }
   }
 
   private makeBtn(
@@ -134,6 +189,7 @@ export class PetHoverPill {
     const text = document.createElement("span");
     text.textContent = label;
     btn.append(makeIcon(icon), text);
+    btn.addEventListener("pointerdown", (e) => e.stopPropagation());
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       onClick();
@@ -141,30 +197,22 @@ export class PetHoverPill {
     return btn;
   }
 
-  private setBtnContent(btn: HTMLButtonElement, icon: PillIcon, label: string) {
-    const iconSpan = btn.querySelector(".ui-icon");
-    const textSpan = btn.querySelector("span:last-child");
-    if (iconSpan) iconSpan.innerHTML = PILL_ICONS[icon];
-    if (textSpan) textSpan.textContent = label;
+  setMode(_mode: string) {
+    // Sleep toggle lives in tray / Workshop preferences to keep hover pill minimal
   }
 
-  setMode(mode: string) {
-    this.setBtnContent(
-      this.sleepBtn,
-      mode === "sleeping" ? "sun" : "moon",
-      mode === "sleeping" ? "唤醒" : "打盹",
-    );
+  setClickThrough(_enabled: boolean) {
+    // Click-through lock lives in tray / Workshop preferences
   }
 
-  setClickThrough(enabled: boolean) {
-    this.setBtnContent(
-      this.lockBtn,
-      enabled ? "lock" : "unlock",
-      enabled ? "已穿透" : "穿透",
-    );
+  setQuickActionCount(_count: number) {
+    // Quick actions open directly by double-clicking the pet so the bottom pill stays minimal ("设置")
   }
 
-  setAvailableUpdate(version: string | null, mode: "auto" | "manual" = "manual") {
+  setAvailableUpdate(
+    version: string | null,
+    mode: "auto" | "installer" | "manual" = "manual",
+  ) {
     this.availableVersion = version;
     this.settingsBtn.classList.toggle("has-update", Boolean(version));
     if (!version) {
@@ -172,7 +220,9 @@ export class PetHoverPill {
       return;
     }
     this.updateBadgeText.textContent =
-      mode === "auto" ? `新版本 v${version} · 更新` : `新版本 v${version} · 下载`;
+      mode === "auto" || mode === "installer"
+        ? `新版本 v${version} · 更新`
+        : `新版本 v${version} · 下载`;
     this.updateBadge.hidden = false;
   }
 

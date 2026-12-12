@@ -1,14 +1,24 @@
+import {
+  buildDeskpetUpdateCheckUrl,
+  buildReleaseTagUrl,
+  GITHUB_LATEST_RELEASE_API,
+  GITHUB_RELEASES_URL,
+  JSDELIVR_TAGS_API,
+  OFFICIAL_DOWNLOAD_PAGE_URL,
+  OFFICIAL_WEBSITE_HOST,
+  OFFICIAL_WEBSITE_URL,
+} from "../config/hosts.js";
 import type { AppMetaInfo } from "../types.js";
 
-export const OFFICIAL_WEBSITE_URL = "https://mofli.superun.yun";
-export const OFFICIAL_DOWNLOAD_PAGE_URL = "https://mofli.superun.yun/#ecosystem";
-export const SUPERUN_LATEST_JSON_URL = "https://mofli.superun.yun/latest.json";
-export const JSDELIVR_TAGS_API =
-  "https://data.jsdelivr.com/v1/packages/gh/iHeyTang/mofli-deskpet";
-export const GITHUB_LATEST_RELEASE_API =
-  "https://api.github.com/repos/iHeyTang/mofli-deskpet/releases/latest";
-export const GITHUB_RELEASES_URL =
-  "https://github.com/iHeyTang/mofli-deskpet/releases/latest";
+export {
+  buildReleaseTagUrl,
+  GITHUB_LATEST_RELEASE_API,
+  GITHUB_RELEASES_URL,
+  JSDELIVR_TAGS_API,
+  OFFICIAL_DOWNLOAD_PAGE_URL,
+  OFFICIAL_WEBSITE_HOST,
+  OFFICIAL_WEBSITE_URL,
+};
 
 const IGNORED_UPDATE_KEY = "mofli.deskpet.ignored_update.v1";
 
@@ -29,18 +39,33 @@ export interface GitHubReleasePayload {
   assets?: GitHubReleaseAsset[];
 }
 
-export interface SuperunManifestPayload {
-  version?: string;
-  tag_name?: string;
-  notes?: string;
-  body?: string;
-  url?: string;
-  downloadUrl?: string;
-  download_url?: string;
-  releaseUrl?: string;
-  release_url?: string;
-  platforms?: Record<string, { url?: string; signature?: string }>;
-  assets?: GitHubReleaseAsset[];
+export interface CloudUpdateAsset {
+  platform: "macos" | "windows";
+  arch: "aarch64" | "x64";
+  format: "dmg" | "exe" | "msi";
+  fileName: string;
+  url: string;
+  sizeBytes: number | null;
+  sha256: string | null;
+  mirrored: boolean;
+}
+
+export interface CloudUpdateResponse {
+  product?: string;
+  latest?: {
+    version?: string;
+    tag?: string;
+    publishedAt?: string | null;
+    notes?: string | null;
+    releasePageUrl?: string;
+    sourceUrl?: string;
+  };
+  assets?: CloudUpdateAsset[];
+  checkedAt?: string;
+  currentVersion?: string | null;
+  updateAvailable?: boolean | null;
+  recommended?: CloudUpdateAsset | null;
+  warnings?: Array<{ code?: string; message?: string }>;
 }
 
 interface JsDelivrPackagePayload {
@@ -49,19 +74,35 @@ interface JsDelivrPackagePayload {
 
 export interface ManualUpdateCandidate {
   version: string;
+  publishedAt?: string;
   body?: string;
   /** Secondary GitHub release notes / backup page */
   releaseUrl: string;
-  /** Primary China-accessible download page (defaults to mofli.superun.yun/#ecosystem) */
+  /** Primary China-accessible official download page */
   downloadUrl: string;
   /** Official website landing URL */
   websiteUrl: string;
+  /** Direct verified installer URL (CDN mirror or cloud proxy) */
+  installerUrl?: string;
   assetName?: string;
-  source: "superun" | "jsdelivr" | "github";
+  assetSizeBytes?: number;
+  assetSha256?: string;
+  mirrored?: boolean;
+  source: "superun-cloud" | "jsdelivr" | "github";
 }
 
 export function normalizeVersion(raw: string): string {
   return raw.trim().replace(/^[vV]/, "");
+}
+
+export function formatAssetSize(bytes?: number | null): string | undefined {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return undefined;
+  }
+  const mib = 1024 * 1024;
+  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${Math.round(bytes)} B`;
 }
 
 interface ParsedSemver {
@@ -129,7 +170,7 @@ export function compareSemver(remote: string, current: string): number {
 }
 
 /**
- * Pick the most suitable release installer asset for the current OS / CPU architecture.
+ * Pick the most suitable GitHub release installer asset for the current OS / CPU architecture.
  */
 export function selectPlatformAsset(
   assets: readonly GitHubReleaseAsset[] | undefined,
@@ -166,18 +207,54 @@ export function selectPlatformAsset(
   return null;
 }
 
-function platformTargetKey(platform?: string, arch?: string): string | null {
+function selectCloudAsset(
+  assets: readonly CloudUpdateAsset[] | undefined,
+  platform?: string,
+  arch?: string,
+): CloudUpdateAsset | null {
+  if (!assets || assets.length === 0) return null;
   if (platform === "macos") {
-    return arch === "aarch64" || arch === "arm64"
-      ? "darwin-aarch64"
-      : "darwin-x86_64";
+    const normalizedArch =
+      arch === "aarch64" || arch === "arm64"
+        ? "aarch64"
+        : arch === "x86_64" || arch === "x64" || arch === "amd64"
+          ? "x64"
+          : null;
+    if (!normalizedArch) return null;
+    return (
+      assets.find(
+        (asset) =>
+          asset.platform === "macos" &&
+          asset.arch === normalizedArch &&
+          asset.format === "dmg",
+      ) ?? null
+    );
   }
-  if (platform === "windows") return "windows-x86_64";
+  if (platform === "windows") {
+    if (arch && arch !== "x64" && arch !== "x86_64" && arch !== "amd64") {
+      return null;
+    }
+    return (
+      assets.find(
+        (asset) =>
+          asset.platform === "windows" &&
+          asset.arch === "x64" &&
+          asset.format === "exe",
+      ) ??
+      assets.find(
+        (asset) =>
+          asset.platform === "windows" &&
+          asset.arch === "x64" &&
+          asset.format === "msi",
+      ) ??
+      null
+    );
+  }
   return null;
 }
 
 /** Clean release notes markdown into a compact readable summary for the Workshop card. */
-export function summarizeReleaseNotes(raw?: string): string | undefined {
+export function summarizeReleaseNotes(raw?: string | null): string | undefined {
   if (!raw) return undefined;
   const lines = raw
     .split(/\r?\n/)
@@ -199,16 +276,9 @@ export function summarizeReleaseNotes(raw?: string): string | undefined {
   return lines.slice(0, 3).join("\n");
 }
 
-export function buildReleaseTagUrl(version: string): string {
-  const clean = normalizeVersion(version);
-  return clean
-    ? `https://github.com/iHeyTang/mofli-deskpet/releases/tag/v${clean}`
-    : GITHUB_RELEASES_URL;
-}
-
 function defaultBrowserFetchJson(url: string): Promise<string> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 7000);
+  const timer = window.setTimeout(() => controller.abort(), 12_000);
   return fetch(url, {
     headers: { Accept: "application/json, application/vnd.github+json" },
     signal: controller.signal,
@@ -226,54 +296,49 @@ function defaultBrowserFetchJson(url: string): Promise<string> {
 }
 
 /**
- * Parse a `mofli.superun.yun/latest.json` or `/version.json` payload
- * (supports both standard Tauri v2 `latest.json` and simplified `{ version, notes, url }`).
+ * Parse the official Superun Cloud `/apps/mofli-deskpet/latest` response contract.
  */
-export function resolveSuperunManifestUpdate(
-  manifest: SuperunManifestPayload,
+export function resolveCloudUpdate(
+  payload: CloudUpdateResponse,
   meta: AppMetaInfo,
 ): ManualUpdateCandidate | null {
   const latestVersion = normalizeVersion(
-    manifest.version || manifest.tag_name || "",
+    payload.latest?.version || payload.latest?.tag || "",
   );
   if (!latestVersion) return null;
-  if (compareSemver(latestVersion, meta.version) <= 0) return null;
 
-  const targetKey = platformTargetKey(meta.platform, meta.arch);
-  const platformEntry = targetKey ? manifest.platforms?.[targetKey] : undefined;
-  const matchedAsset = selectPlatformAsset(
-    manifest.assets,
-    meta.platform,
-    meta.arch,
-  );
-  const downloadUrl =
-    manifest.downloadUrl ||
-    manifest.download_url ||
-    manifest.url ||
-    OFFICIAL_DOWNLOAD_PAGE_URL;
-  const releaseUrl =
-    manifest.releaseUrl ||
-    manifest.release_url ||
-    buildReleaseTagUrl(latestVersion);
-  const inferredAsset =
-    matchedAsset?.name ??
-    (platformEntry?.url
-      ? platformEntry.url.split("/").pop()?.split("?")[0]
-      : undefined);
+  const isNewer =
+    typeof payload.updateAvailable === "boolean"
+      ? payload.updateAvailable && compareSemver(latestVersion, meta.version) > 0
+      : compareSemver(latestVersion, meta.version) > 0;
+  if (!isNewer) return null;
+
+  const matchedAsset =
+    payload.recommended ??
+    selectCloudAsset(payload.assets, meta.platform, meta.arch);
 
   return {
     version: latestVersion,
-    body: summarizeReleaseNotes(manifest.notes || manifest.body),
-    releaseUrl,
-    downloadUrl,
-    websiteUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
-    assetName: inferredAsset,
-    source: "superun",
+    publishedAt: payload.latest?.publishedAt ?? undefined,
+    body: summarizeReleaseNotes(payload.latest?.notes),
+    releaseUrl:
+      payload.latest?.releasePageUrl || buildReleaseTagUrl(latestVersion),
+    downloadUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+    websiteUrl: OFFICIAL_WEBSITE_URL,
+    installerUrl: matchedAsset?.url,
+    assetName: matchedAsset?.fileName,
+    assetSizeBytes:
+      typeof matchedAsset?.sizeBytes === "number"
+        ? matchedAsset.sizeBytes
+        : undefined,
+    assetSha256: matchedAsset?.sha256 ?? undefined,
+    mirrored: matchedAsset?.mirrored,
+    source: "superun-cloud",
   };
 }
 
 /**
- * Parse jsDelivr's GitHub tags response (China-friendly CDN, auto-updates with git tags).
+ * Parse jsDelivr's GitHub tags response (China-friendly CDN fallback).
  */
 export function resolveJsDelivrUpdate(
   payload: JsDelivrPackagePayload,
@@ -296,14 +361,14 @@ export function resolveJsDelivrUpdate(
     version: latest,
     releaseUrl: buildReleaseTagUrl(latest),
     downloadUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
-    websiteUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+    websiteUrl: OFFICIAL_WEBSITE_URL,
     source: "jsdelivr",
   };
 }
 
 /**
  * Evaluate a GitHub latest-release payload against the currently installed version.
- * Always prioritizes `mofli.superun.yun/#ecosystem` as primary download page for domestic users.
+ * Always prioritizes the official website download section for domestic users.
  */
 export function resolveManualReleaseUpdate(
   release: GitHubReleasePayload,
@@ -327,7 +392,7 @@ export function resolveManualReleaseUpdate(
     body: summarizeReleaseNotes(release.body),
     releaseUrl,
     downloadUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
-    websiteUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+    websiteUrl: OFFICIAL_WEBSITE_URL,
     assetName: matchedAsset?.name,
     source: "github",
   };
@@ -335,9 +400,10 @@ export function resolveManualReleaseUpdate(
 
 /**
  * China-first multi-source update check:
- * 1. `https://mofli.superun.yun/latest.json` (primary domestic manifest, Tauri-compatible)
- * 2. `https://data.jsdelivr.com/v1/packages/gh/iHeyTang/mofli-deskpet` (China-friendly CDN tags)
- * 3. `https://api.github.com/repos/iHeyTang/mofli-deskpet/releases/latest` (international fallback)
+ * 1. Official Superun Cloud API (`config/hosts.json` -> `apps/mofli-deskpet/latest`)
+ *    Returns version comparison, release notes, CDN-mirrored direct installer URL, size & SHA-256.
+ * 2. Fallback: jsDelivr GitHub tags API
+ * 3. Fallback: GitHub Releases API
  */
 export async function fetchLatestUpdateChinaFirst(
   meta: AppMetaInfo,
@@ -345,18 +411,24 @@ export async function fetchLatestUpdateChinaFirst(
 ): Promise<ManualUpdateCandidate | null> {
   const errors: string[] = [];
 
-  // 1. Domestic primary: mofli.superun.yun/latest.json
+  // 1. Official Superun Cloud API (returns mirrored CDN installer + SHA-256)
   try {
-    const raw = await fetcher(SUPERUN_LATEST_JSON_URL);
-    const parsed = JSON.parse(raw) as SuperunManifestPayload;
-    if (parsed && (parsed.version || parsed.tag_name)) {
-      return resolveSuperunManifestUpdate(parsed, meta);
+    const cloudUrl = buildDeskpetUpdateCheckUrl({
+      version: meta.version,
+      platform: meta.platform && meta.platform !== "web" ? meta.platform : undefined,
+      arch: meta.arch && meta.arch !== "web" ? meta.arch : undefined,
+    });
+    const raw = await fetcher(cloudUrl);
+    const parsed = JSON.parse(raw) as CloudUpdateResponse;
+    if (parsed && (parsed.latest?.version || parsed.latest?.tag)) {
+      return resolveCloudUpdate(parsed, meta);
     }
+    errors.push("云端版本响应缺少版本号");
   } catch (err) {
     errors.push(err instanceof Error ? err.message : String(err));
   }
 
-  // 3. China-friendly CDN fallback: jsDelivr GitHub tags (fast in mainland China, zero manual JSON needed)
+  // 2. China-friendly CDN fallback: jsDelivr GitHub tags
   try {
     const raw = await fetcher(JSDELIVR_TAGS_API);
     const parsed = JSON.parse(raw) as JsDelivrPackagePayload;
@@ -367,7 +439,7 @@ export async function fetchLatestUpdateChinaFirst(
     errors.push(err instanceof Error ? err.message : String(err));
   }
 
-  // 4. International fallback: GitHub Releases API
+  // 3. International fallback: GitHub Releases API
   try {
     const raw = await fetcher(GITHUB_LATEST_RELEASE_API);
     const parsed = JSON.parse(raw) as GitHubReleasePayload;

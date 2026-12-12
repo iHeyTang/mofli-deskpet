@@ -326,7 +326,12 @@ export class PetCrowdCoordinator {
       this.callbacks.onDirective({
         id: b.id,
         react: { intent: "happy", duration: 1.55 },
-        impulse: { y: -1.35, squash: -0.42 },
+        hop: {
+          dx: idx % 2 === 0 ? 0.22 : -0.22,
+          height: 0.86,
+          duration: 0.56,
+          spin: idx % 2 === 0 ? 0.16 : -0.16,
+        },
         cue: {
           kind: idx % 2 === 0 ? "heart" : "star",
           count: 2,
@@ -570,10 +575,10 @@ export class PetCrowdCoordinator {
         for (const b of this.bodies) {
           const g = result.gazeById[b.id];
           if (!g) continue;
+          // Only explicit user-triggered group moments (huddle greet or actively dragging a peer)
+          // should override live mouse gaze tracking; passive peer peeking yields to the cursor!
           const isPriority =
-            isCentroid ||
-            Boolean(activeFocus && activeFocus !== b.id) ||
-            Boolean(b.gaze && b.gaze.lockTimer > 0);
+            isCentroid || Boolean(activeFocus && activeFocus !== b.id);
           const isLocal = !localId || b.id === localId;
           if (isLocal) {
             ensureDir(b.id).gaze = {

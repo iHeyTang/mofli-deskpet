@@ -11,12 +11,18 @@ import {
   stepIdleGlance,
   type AttachmentInstance,
   type BodyContactSignal,
+  type BodyLocomotionSignal,
   type CreatureBundle,
   type CueSignal,
+  type HopSignal,
   type MountDynamicsMap,
   type PetCrowdGazeState,
+  type PetSequence,
+  type PhysicsImpulse,
   type Point,
+  type PropStateSignal,
   type PropStateSpec,
+  type SemanticIntent,
   type SequenceStep,
 } from "@mofli/core";
 import { createSvgRenderer } from "@mofli/core/browser";
@@ -41,6 +47,7 @@ import {
   resolveDeskPropAttachment,
   resolveSettingsEngine,
 } from "./presets.js";
+import { registerSyncedVaultIntoRegistry } from "./vault.js";
 
 export type PetMode = "idle" | "typing-fast" | "sleeping" | "privacy";
 
@@ -55,6 +62,7 @@ export interface ControllerCallbacks {
   onDragStart?: () => void;
   onDragMove?: (dx: number, dy: number, vxPx: number, vyPx: number) => void;
   onDragEnd?: (vxPx: number, vyPx: number) => void;
+  onDoubleClick?: () => void;
   onContextMenu?: (x: number, y: number) => void;
   onPropStateChange?: (activeStateId: string, specs: PropStateSpec[]) => void;
 }
@@ -67,6 +75,14 @@ export interface ControllerCallbacks {
  * - Autonomous idle glancing (`stepIdleGlance`) when cursor is stationary
  * - Direct interactive prop clicking (`hitTestAttachment`) + whole-body mochi physics
  */
+const GAZE_HOLD_AFTER_STOP_SEC = 4.5;
+const GAZE_ENTER_IDLE_SEC = 14.0;
+const GAZE_VIGNETTE_IDLE_SEC = 15.0;
+const GAZE_IDLE_WAKE_ACCUM = 0.045;
+const GAZE_IDLE_PACE_SCALE = 0.42;
+
+const GAZE_IDLE_AMPLITUDE = 0.72;
+
 export class DeskPetController {
   readonly registry = createDeskRegistry();
   private renderer: ReturnType<typeof createSvgRenderer>;
@@ -101,6 +117,11 @@ export class DeskPetController {
   private sentenceKeyCount = 0;
   private meritCount = 0;
   private lastPointer: Point = { x: 0, y: 0 };
+  private lastCursorGaze: Point = { x: 0, y: 0 };
+  private currentLook: Point = { x: 0, y: 0 };
+  private gazeMode: "pointer" | "linger" | "idle" = "idle";
+  private idleWakeAccum = 0;
+  private lastRawPointerMoveAt = -10;
 
   // Prop state & autonomous life coordination
   private manualPropStateUntil = -10;
@@ -117,6 +138,26 @@ export class DeskPetController {
   private osPrivacyActive = false;
   private demoPrivacyActive = false;
   private demoPrivacyTimer: number | null = null;
+
+  // Plugin arbitration leases & temporary wardrobe overrides
+  private pluginIntentLease: {
+    pluginId: string;
+    priority: number;
+    expiresAt: number;
+  } | null = null;
+  private pluginPropLease: {
+    pluginId: string;
+    priority: number;
+    expiresAt: number;
+  } | null = null;
+  private pluginAccessories: Array<{
+    pluginId: string;
+    attachmentId: string;
+    expiresAt: number;
+  }> = [];
+  private pluginSignals = new Map<string, Map<string, number>>();
+  private ambientEnergy = 0;
+  private pluginPulseTimers = new Map<string, Set<number>>();
 
   // Pointer drag vs tap distinction + live 60fps mochi drag physics
   private pointerId: number | null = null;
@@ -191,6 +232,7 @@ export class DeskPetController {
     } else if (step.type === "pose") {
       this.engine.setPose(step.pose, at);
     } else if (step.type === "look") {
+      this.currentLook = { x: step.point.x, y: step.point.y };
       this.engine.handle({ type: "hover", value: (step.attention ?? 1) > 0 }, at);
       this.engine.handle({ type: "look", value: step.point }, at);
     } else if (step.type === "prop.state") {
@@ -484,7 +526,21 @@ export class DeskPetController {
       () => {
         this.stageHovering = false;
         this.petting.reset();
-        this.engine.handle({ type: "hover", value: false }, this.time);
+        // Keep engine attention steady when global gaze tracking or autonomous life is active
+        // so leaving the pet box never causes an abrupt center-snap glitch.
+        if (!this.settings.trackGaze && !this.settings.autonomousLife) {
+          this.engine.handle({ type: "hover", value: false }, this.time);
+        }
+      },
+      { signal },
+    );
+
+    this.stageEl.addEventListener(
+      "dblclick",
+      (e) => {
+        if (e.button !== 0 || this.dragTriggered) return;
+        e.preventDefault();
+        this.callbacks.onDoubleClick?.();
       },
       { signal },
     );
@@ -586,7 +642,15 @@ export class DeskPetController {
   private resolvePropInstances(
     baseInstances: readonly AttachmentInstance[],
   ): AttachmentInstance[] {
-    const instances: AttachmentInstance[] = [...baseInstances];
+    const propSize = clamp(this.settings.propSize, 0.75, 1.25);
+    const instances: AttachmentInstance[] = baseInstances.map((inst) =>
+      inst.attachment.mount === "character.prop"
+        ? {
+            ...inst,
+            parameters: { ...(inst.parameters ?? {}), size: propSize },
+          }
+        : inst,
+    );
     const hasImportedProp = instances.some(
       (inst) => inst.attachment.mount === "character.prop",
     );
@@ -596,7 +660,7 @@ export class DeskPetController {
         instances.push({
           id: prop.id,
           attachment: prop,
-          parameters: { size: clamp(this.settings.propSize, 0.75, 1.25) },
+          parameters: { size: propSize },
         });
       }
     }
@@ -605,12 +669,23 @@ export class DeskPetController {
 
   applySettings(next: DeskSettings, forceRebuild = false) {
     const prev = this.settings;
-    const customChanged =
+    const prevInlineAtts = JSON.stringify(prev.customBundle?.attachments ?? null);
+    const nextInlineAtts = JSON.stringify(next.customBundle?.attachments ?? null);
+    const customStructureChanged =
+      Boolean(prev.customBundle) !== Boolean(next.customBundle) ||
+      Boolean(prev.customConfig) !== Boolean(next.customConfig) ||
+      prevInlineAtts !== nextInlineAtts ||
+      (prev.customBundle?.config?.skin?.rig ?? null) !==
+        (next.customBundle?.config?.skin?.rig ?? null) ||
+      (prev.customConfig?.skin?.rig ?? null) !==
+        (next.customConfig?.skin?.rig ?? null);
+    const customConfigChanged =
       JSON.stringify(prev.customConfig) !== JSON.stringify(next.customConfig) ||
-      JSON.stringify(prev.customBundle ?? null) !==
-        JSON.stringify(next.customBundle ?? null);
+      JSON.stringify(prev.customBundle?.config ?? null) !==
+        JSON.stringify(next.customBundle?.config ?? null);
 
     const bodyChanged =
+      customConfigChanged ||
       prev.presetId !== next.presetId ||
       prev.skinId !== next.skinId ||
       prev.shape !== next.shape ||
@@ -619,6 +694,8 @@ export class DeskPetController {
         JSON.stringify(next.markings ?? null) ||
       JSON.stringify(prev.presetRigConfig ?? null) !==
         JSON.stringify(next.presetRigConfig ?? null) ||
+      JSON.stringify(prev.surfaceStyle ?? null) !==
+        JSON.stringify(next.surfaceStyle ?? null) ||
       prev.eyeStyle !== next.eyeStyle ||
       prev.material !== next.material ||
       prev.bodyColor !== next.bodyColor ||
@@ -633,9 +710,12 @@ export class DeskPetController {
       prev.showKeyLabels !== next.showKeyLabels;
 
     const wearablesChanged =
+      customConfigChanged ||
       JSON.stringify(prev.attachments) !== JSON.stringify(next.attachments) ||
       JSON.stringify(prev.attachmentParams) !==
-        JSON.stringify(next.attachmentParams);
+        JSON.stringify(next.attachmentParams) ||
+      JSON.stringify(prev.attachmentColors ?? null) !==
+        JSON.stringify(next.attachmentColors ?? null);
 
     const dozeChanged = prev.idleSleepSeconds !== next.idleSleepSeconds;
     const lifeTurnedOff = prev.autonomousLife && !next.autonomousLife;
@@ -647,11 +727,19 @@ export class DeskPetController {
     if (lifeTurnedOff && this.sequencePlayer.currentId?.startsWith("auto-")) {
       this.sequencePlayer.stop();
     }
+    if (
+      this.engine &&
+      !next.trackGaze &&
+      !next.autonomousLife &&
+      (prev.trackGaze || prev.autonomousLife)
+    ) {
+      this.applyLook(0, 0);
+    }
     if (cuesTurnedOff && this.engine) {
       this.engine.clearCues();
     }
 
-    const mustRebuild = !this.engine || forceRebuild || customChanged;
+    const mustRebuild = !this.engine || forceRebuild || customStructureChanged;
 
     if (mustRebuild) {
       const resolved = resolveSettingsEngine(this.settings, this.registry);
@@ -668,6 +756,10 @@ export class DeskPetController {
       this.time = 0;
       this.lastActiveAt = 0;
       this.lastPointerMoveAt = -10;
+      this.lastRawPointerMoveAt = -10;
+      this.gazeMode = "idle";
+      this.idleWakeAccum = 0;
+      this.currentLook = { x: 0, y: 0 };
       this.manualSleeping = false;
       this.autoSleeping = false;
       this.manualPropStateUntil = -10;
@@ -678,6 +770,7 @@ export class DeskPetController {
       if (this.isPrivacyActive()) {
         this.engine.handle({ type: "privacy", active: true }, this.time);
       }
+      this.syncRuntimeSignalsToEngine();
       this.renderFrame(0);
       this.syncPropStateNotification(true);
       return;
@@ -745,6 +838,10 @@ export class DeskPetController {
     return parseImportedCreature(jsonText, this.registry);
   }
 
+  syncVaultRegistry(): number {
+    return registerSyncedVaultIntoRegistry(this.registry);
+  }
+
   clearCustomConfig() {
     this.settings = {
       ...this.settings,
@@ -760,6 +857,424 @@ export class DeskPetController {
 
   getMode(): PetMode {
     return this.mode;
+  }
+
+  /**
+   * Compute horizontal offset (in CSS px) from the pet stage's geometric center
+   * to the pet's main body silhouette center (ignoring asymmetric side props like mouse/guitar),
+   * so all floating plugin cards and the bottom hover pill visually center on the pet's body.
+   */
+  getBodyCenterOffsetPx(): number {
+    if (!this.engine) return 0;
+    try {
+      const f = this.engine.sample(this.time, true);
+      const vb = f.viewBox ?? { x: -158, y: -158, width: 316, height: 316 };
+      const vbMidX = vb.x + vb.width * 0.5;
+      let bodyMidX = vbMidX;
+      if (f.surface?.contour && f.surface.contour.length >= 3) {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        for (const p of f.surface.contour) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+        }
+        if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+          bodyMidX = (minX + maxX) * 0.5;
+        }
+      } else if (f.surface?.center) {
+        bodyMidX = f.surface.center.x;
+      }
+      const stageWidth = this.stageEl.offsetWidth || 174 * this.settings.scale;
+      const offsetPx = ((bodyMidX - vbMidX) / Math.max(1, vb.width)) * stageWidth;
+      return Math.round(clamp(offsetPx, -24, 24) * 10) / 10;
+    } catch {
+      return 0;
+    }
+  }
+
+  isPrivacyShieldActive(): boolean {
+    return this.isPrivacyActive();
+  }
+
+  getPluginSnapshot() {
+    const nowMs = performance.now();
+    return {
+      kpm: this.computeKpm(nowMs),
+      sessionKeyCount: this.sessionKeyCount,
+      mode: this.mode,
+      privacyActive: this.isPrivacyActive(),
+      propId: this.settings.propId,
+    };
+  }
+
+  private canPluginPreempt(
+    lease: { pluginId: string; priority: number; expiresAt: number } | null,
+    pluginId: string,
+    priority: number,
+  ): boolean {
+    if (!lease) return true;
+    if (this.time >= lease.expiresAt) return true;
+    if (lease.pluginId === pluginId) return true;
+    return priority >= lease.priority;
+  }
+
+  private rebuildWardrobeWithPlugins(transitionStyle: "pop" | "drop" | "fade" = "pop") {
+    if (!this.engine) return;
+    try {
+      const config = buildPetConfig(this.settings);
+      const baseWearables = config.attachments.map(
+        (ref) => this.registry.resolveAttachment(ref).instance,
+      );
+      const mergedByMount = new Map<string, AttachmentInstance>();
+      for (const inst of baseWearables) {
+        mergedByMount.set(inst.attachment.mount, inst);
+      }
+      for (const override of this.pluginAccessories) {
+        try {
+          const resolved = this.registry.resolveAttachment({
+            id: `plugin-${override.attachmentId}`,
+            type: override.attachmentId,
+            version: 1,
+          });
+          mergedByMount.set(
+            resolved.instance.attachment.mount,
+            resolved.instance,
+          );
+        } catch {
+          // Ignore unknown accessory IDs gracefully
+        }
+      }
+      const nextInstances = this.resolvePropInstances(
+        Array.from(mergedByMount.values()),
+      );
+      this.wardrobe.set(nextInstances, this.time, {
+        style: transitionStyle,
+        duration: 0.28,
+      });
+      this.engine.setHandGuide(resolveHandGuide(nextInstances));
+      this.engine.setPropStates(resolvePropStates(nextInstances));
+    } catch {
+      // Guard against invalid custom accessory state
+    }
+  }
+
+  private pruneExpiredPluginAccessories() {
+    if (this.pluginAccessories.length === 0) return;
+    const nowMs = performance.now();
+    const before = this.pluginAccessories.length;
+    this.pluginAccessories = this.pluginAccessories.filter(
+      (item) => item.expiresAt > nowMs,
+    );
+    if (this.pluginAccessories.length !== before) {
+      this.rebuildWardrobeWithPlugins("fade");
+    }
+  }
+
+  private clearPluginPulseTimers(pluginId: string) {
+    const timers = this.pluginPulseTimers.get(pluginId);
+    if (!timers) return;
+    for (const id of timers) {
+      window.clearTimeout(id);
+    }
+    timers.clear();
+    this.pluginPulseTimers.delete(pluginId);
+  }
+
+  pluginReact(
+    pluginId: string,
+    intent: SemanticIntent,
+    duration = 2.4,
+    priority = 40,
+  ) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    const clampedPriority = clamp(priority, 0, 100);
+    if (this.manualSleeping && clampedPriority < 70) return;
+    if (
+      !this.canPluginPreempt(this.pluginIntentLease, pluginId, clampedPriority)
+    ) {
+      return;
+    }
+    if ((this.manualSleeping || this.autoSleeping) && clampedPriority >= 70) {
+      this.manualSleeping = false;
+      this.autoSleeping = false;
+      this.engine.handle({ type: "wake" }, this.time);
+    }
+    const clampedDuration = clamp(duration, 0.35, 12);
+    this.pluginIntentLease = {
+      pluginId,
+      priority: clampedPriority,
+      expiresAt: this.time + clampedDuration,
+    };
+    this.markActive(false);
+    this.engine.react(intent, this.time, clampedDuration);
+  }
+
+  pluginEmitCue(_pluginId: string, cue: CueSignal) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    this.emitCueIfEnabled(cue);
+  }
+
+  private syncRuntimeSignalsToEngine() {
+    if (!this.engine) return;
+    this.engine.clearSignals();
+    // Ambient typing/activity energy (drives built-in `signal-antenna` unless a plugin sets `energy`)
+    this.engine.setSignal("energy", this.ambientEnergy);
+    for (const bucket of this.pluginSignals.values()) {
+      for (const [key, val] of bucket.entries()) {
+        try {
+          this.engine.setSignal(key, val);
+        } catch {
+          // Ignore invalid signal names/values defensively
+        }
+      }
+    }
+  }
+
+  pluginHop(_pluginId: string, signal: HopSignal = {}) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    const clean: HopSignal = {
+      ...(signal.dx !== undefined ? { dx: clamp(signal.dx, -1, 1) } : {}),
+      ...(signal.height !== undefined
+        ? { height: clamp(signal.height, 0.15, 1.5) }
+        : {}),
+      ...(signal.duration !== undefined
+        ? { duration: clamp(signal.duration, 0.22, 1.4) }
+        : {}),
+      ...(signal.spin !== undefined ? { spin: clamp(signal.spin, -1, 1) } : {}),
+    };
+    this.markActive(false);
+    this.engine.hop(clean, this.time);
+    this.springs.impulse(
+      clamp((clean.dx ?? 0) * 1.4, -2.2, 2.2),
+      clamp(-(clean.height ?? 0.85) * 1.8, -2.6, -0.3),
+      clamp((clean.spin ?? 0) * 0.9, -1.6, 1.6),
+    );
+  }
+
+  pluginSetLocomotion(_pluginId: string, signal: BodyLocomotionSignal | null) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    if (!signal) {
+      this.engine.clearLocomotion(this.time);
+      return;
+    }
+    this.engine.setLocomotion(signal, this.time);
+  }
+
+  pluginSetSignal(pluginId: string, name: string, value: number) {
+    if (this.dead || !this.engine) return;
+    const cleanName = name.trim();
+    if (!cleanName || typeof value !== "number" || !Number.isFinite(value)) {
+      return;
+    }
+    let bucket = this.pluginSignals.get(pluginId);
+    if (!bucket) {
+      bucket = new Map();
+      this.pluginSignals.set(pluginId, bucket);
+    }
+    bucket.set(cleanName, value);
+    this.syncRuntimeSignalsToEngine();
+  }
+
+  pluginClearSignal(pluginId: string, name?: string) {
+    const bucket = this.pluginSignals.get(pluginId);
+    if (!bucket) return;
+    if (name && name.trim()) {
+      bucket.delete(name.trim());
+      if (bucket.size === 0) this.pluginSignals.delete(pluginId);
+    } else {
+      this.pluginSignals.delete(pluginId);
+    }
+    this.syncRuntimeSignalsToEngine();
+  }
+
+  pluginImpulse(_pluginId: string, signal: PhysicsImpulse) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    const clamped: PhysicsImpulse = {
+      x: signal.x !== undefined ? clamp(signal.x, -2.5, 2.5) : undefined,
+      y: signal.y !== undefined ? clamp(signal.y, -2.5, 2.5) : undefined,
+      spin: signal.spin !== undefined ? clamp(signal.spin, -2.0, 2.0) : undefined,
+      squash:
+        signal.squash !== undefined ? clamp(signal.squash, -0.7, 0.7) : undefined,
+    };
+    this.engine.impulse(clamped, this.time);
+    this.springs.impulse(
+      clamp((clamped.x ?? 0) * 1.4, -2.8, 2.8),
+      clamp((clamped.y ?? 0) * 1.4, -2.8, 2.8),
+      clamp((clamped.spin ?? 0) * 1.1, -2.2, 2.2),
+    );
+  }
+
+  pluginSetPropState(
+    pluginId: string,
+    signal: PropStateSignal,
+    priority = 40,
+  ) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    const clampedPriority = clamp(priority, 0, 100);
+    if (this.manualSleeping && clampedPriority < 70) return;
+    if (
+      clampedPriority < 65 &&
+      (this.time < this.manualPropStateUntil || this.time - this.lastKeyAt < 1.8)
+    ) {
+      return;
+    }
+    if (
+      !this.canPluginPreempt(this.pluginPropLease, pluginId, clampedPriority)
+    ) {
+      return;
+    }
+    const specs = this.engine.getPropStates();
+    if (specs.length === 0) return;
+
+    let resolvedState = signal.state;
+    if (
+      resolvedState !== "idle" &&
+      !specs.some((spec) => spec.id === resolvedState)
+    ) {
+      const wantBurst =
+        resolvedState === "rapid" ||
+        resolvedState === "fast" ||
+        resolvedState === "burst" ||
+        resolvedState === "combo" ||
+        (signal.tempo ?? 1) >= 1.25;
+      resolvedState =
+        pickPropReactiveState(specs, wantBurst ? "burst" : "steady") ??
+        specs[0]!.id;
+    }
+
+    const duration = clamp(signal.duration ?? 3.0, 0.4, 20);
+    this.pluginPropLease = {
+      pluginId,
+      priority: clampedPriority,
+      expiresAt: this.time + duration,
+    };
+    this.engine.setPropState(
+      {
+        state: resolvedState,
+        intensity: signal.intensity,
+        tempo: signal.tempo,
+        duration,
+      },
+      this.time,
+    );
+    this.syncPropStateNotification();
+  }
+
+  pluginClearPropState(pluginId: string) {
+    if (this.dead || !this.engine) return;
+    if (this.pluginPropLease && this.pluginPropLease.pluginId === pluginId) {
+      this.pluginPropLease = null;
+      if (this.time >= this.manualPropStateUntil && this.time - this.lastKeyAt > 1.5) {
+        this.engine.clearPropState(this.time);
+        this.syncPropStateNotification();
+      }
+    }
+  }
+
+  pluginPlaySequence(_pluginId: string, sequence: PetSequence) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    if (this.manualSleeping && (sequence.priority ?? 30) < 70) return;
+    if ((this.manualSleeping || this.autoSleeping) && (sequence.priority ?? 30) >= 70) {
+      this.manualSleeping = false;
+      this.autoSleeping = false;
+      this.engine.handle({ type: "wake" }, this.time);
+    }
+    this.markActive(false);
+    this.sequencePlayer.play(sequence, this.time);
+  }
+
+  pluginPulseTyping(
+    pluginId: string,
+    opts?: { count?: number; intervalMs?: number; accent?: "normal" | "confirm" },
+  ) {
+    if (this.dead || !this.engine || this.isPrivacyActive()) return;
+    if (this.manualSleeping || this.time - this.lastKeyAt < 1.4) return;
+
+    const count = clamp(Math.round(opts?.count ?? 4), 1, 14);
+    const intervalMs = clamp(Math.round(opts?.intervalMs ?? 125), 75, 450);
+    const accent = opts?.accent ?? "normal";
+    const keys = [
+      "KeyA",
+      "KeyS",
+      "KeyD",
+      "KeyJ",
+      "KeyK",
+      "KeyF",
+      "KeyL",
+      "KeyE",
+      "KeyI",
+      "KeyR",
+    ];
+
+    this.clearPluginPulseTimers(pluginId);
+    const bucket = new Set<number>();
+    this.pluginPulseTimers.set(pluginId, bucket);
+
+    for (let i = 0; i < count; i++) {
+      const delay = i * intervalMs;
+      const isLast = i === count - 1;
+      const code =
+        isLast && accent === "confirm"
+          ? "Enter"
+          : keys[(i + Math.floor(Math.random() * keys.length)) % keys.length]!;
+      const tDown = window.setTimeout(() => {
+        bucket.delete(tDown);
+        if (
+          this.dead ||
+          this.paused ||
+          this.isPrivacyActive() ||
+          this.time - this.lastKeyAt < 1.2
+        ) {
+          return;
+        }
+        const sigDown = resolveKeySignal({ code, os: "web" }, true, false);
+        this.engine.handle({ type: "input.key", ...sigDown }, this.time);
+        const dir = sigDown.hand === "left" ? -0.22 : 0.22;
+        this.springs.impulse(dir, 0.28, dir * 0.25);
+
+        const tUp = window.setTimeout(() => {
+          bucket.delete(tUp);
+          if (this.dead || this.paused) return;
+          const sigUp = resolveKeySignal({ code, os: "web" }, false, false);
+          this.engine.handle({ type: "input.key", ...sigUp }, this.time);
+        }, Math.min(72, Math.round(intervalMs * 0.6)));
+        bucket.add(tUp);
+      }, delay);
+      bucket.add(tDown);
+    }
+  }
+
+  pluginPushAccessory(pluginId: string, attachmentId: string, ttlMs = 15_000) {
+    if (this.dead || !this.engine) return;
+    const expiresAt = performance.now() + clamp(ttlMs, 1000, 30 * 60_000);
+    this.pluginAccessories = this.pluginAccessories.filter(
+      (item) =>
+        !(item.pluginId === pluginId && item.attachmentId === attachmentId),
+    );
+    this.pluginAccessories.push({ pluginId, attachmentId, expiresAt });
+    this.rebuildWardrobeWithPlugins("pop");
+  }
+
+  pluginClearAccessory(pluginId: string, attachmentId?: string) {
+    const before = this.pluginAccessories.length;
+    this.pluginAccessories = this.pluginAccessories.filter((item) => {
+      if (item.pluginId !== pluginId) return true;
+      if (attachmentId && item.attachmentId !== attachmentId) return true;
+      return false;
+    });
+    if (this.pluginAccessories.length !== before) {
+      this.rebuildWardrobeWithPlugins("fade");
+    }
+  }
+
+  releasePluginLeases(pluginId: string) {
+    this.clearPluginPulseTimers(pluginId);
+    if (this.pluginIntentLease?.pluginId === pluginId) {
+      this.pluginIntentLease = null;
+    }
+    this.pluginClearPropState(pluginId);
+    this.pluginClearAccessory(pluginId);
+    this.pluginClearSignal(pluginId);
   }
 
   getPropStates(): PropStateSpec[] {
@@ -856,8 +1371,8 @@ export class DeskPetController {
     this.scheduleNextAutonomous(18, 30);
     this.engine.handle({ type: "wake" }, this.time);
     this.engine.react("happy", this.time, 0.95);
-    this.springs.impulse(0, 1.9, 0.45);
-    this.engine.impulse({ y: -1.35, squash: -0.42 }, this.time);
+    this.engine.hop({ dx: 0, height: 0.72, duration: 0.52 }, this.time);
+    this.springs.impulse(0, -1.55, 0.35);
     this.emitCueIfEnabled({
       kind: "sparkle",
       count: 3,
@@ -960,6 +1475,19 @@ export class DeskPetController {
       );
     }
 
+    if (dir.hop && !this.isPrivacyActive()) {
+      this.engine.hop(dir.hop, this.time);
+      this.springs.impulse(
+        clamp((dir.hop.dx ?? 0) * 1.2, -2.2, 2.2),
+        clamp(-(dir.hop.height ?? 0.75) * 1.6, -2.4, -0.3),
+        clamp((dir.hop.spin ?? 0) * 0.8, -1.6, 1.6),
+      );
+    }
+
+    if (dir.locomotion !== undefined && !this.isPrivacyActive()) {
+      this.engine.setLocomotion(dir.locomotion, this.time);
+    }
+
     if (dir.react && !this.isPrivacyActive()) {
       if (this.manualSleeping || this.autoSleeping) {
         this.manualSleeping = false;
@@ -974,19 +1502,19 @@ export class DeskPetController {
     }
 
     if (dir.gaze && !this.isPrivacyActive() && !this.manualSleeping && !this.autoSleeping) {
-      const cursorStationary =
-        !this.settings.trackGaze || this.time - this.lastPointerMoveAt > 1.5;
+      const pointerIdleForGlance =
+        !this.settings.trackGaze ||
+        (this.time - this.lastPointerMoveAt > GAZE_ENTER_IDLE_SEC &&
+          this.time - this.lastKeyAt > 6.0);
       if (
         dir.gaze.priority ||
-        (cursorStationary &&
+        (this.settings.autonomousLife &&
+          pointerIdleForGlance &&
           !this.stageHovering &&
           this.pointerId === null &&
           !this.sequencePlayer.active)
       ) {
-        this.engine.handle(
-          { type: "look", value: { x: dir.gaze.x, y: dir.gaze.y } },
-          this.time,
-        );
+        this.applyLook(dir.gaze.x, dir.gaze.y);
       }
     }
   }
@@ -1020,41 +1548,109 @@ export class DeskPetController {
     return Math.round((n * 60_000) / Math.min(60_000, spanMs));
   }
 
-  private syncReactivePropForTyping(kpm: number) {
-    if (this.time < this.manualPropStateUntil) return;
-    const specs = this.engine.getPropStates();
-    if (!specs.length) return;
-    const burstCount = this.burstKeyTimestamps.length;
-    const isBurst = burstCount >= 6 || kpm >= 170;
-    const target = pickPropReactiveState(specs, isBurst ? "burst" : "steady");
-    if (!target) return;
-    const tempo = isBurst
-      ? clamp(1.0 + Math.max(0, kpm - 140) / 280, 1.0, 2.0)
-      : clamp(0.85 + burstCount * 0.06, 0.85, 1.25);
-    this.engine.setPropState(
+  private applyLook(x: number, y: number) {
+    const nx = clamp(x, -1, 1);
+    const ny = clamp(y, -1, 1);
+    this.currentLook = { x: nx, y: ny };
+    this.engine.handle({ type: "look", value: this.currentLook }, this.time);
+  }
+
+  private computeCursorGaze(
+    ev: Extract<GlobalInputEvent, { kind: "mouse_move" }>,
+  ): Point {
+    let localRelX = ev.relX;
+    let localRelY = ev.relY;
+    if (typeof ev.clientX === "number" && typeof ev.clientY === "number") {
+      const rect = this.stageEl.getBoundingClientRect();
+      if (rect.width > 10 && rect.height > 10) {
+        const cx = rect.left + rect.width * 0.5;
+        const cy = rect.top + rect.height * 0.44;
+        const radX = Math.max(180, window.innerWidth * 0.28);
+        const radY = Math.max(160, window.innerHeight * 0.28);
+        localRelX = clamp((ev.clientX - cx) / radX, -1, 1);
+        localRelY = clamp((ev.clientY - cy) / radY, -1, 1);
+      }
+    } else if (
+      this.petSeedId !== "main" &&
+      typeof ev.cursorX === "number" &&
+      typeof ev.cursorY === "number" &&
+      typeof window.screenX === "number" &&
+      window.outerWidth > 0
+    ) {
+      const rect = this.stageEl.getBoundingClientRect();
+      const cx =
+        rect.width > 10
+          ? window.screenX + rect.left + rect.width * 0.5
+          : window.screenX + window.outerWidth * 0.5;
+      const cy =
+        rect.height > 10
+          ? window.screenY + rect.top + rect.height * 0.44
+          : window.screenY + window.outerHeight * 0.44;
+      const radX = Math.max(240, (window.screen?.availWidth || 1440) * 0.32);
+      const radY = Math.max(200, (window.screen?.availHeight || 900) * 0.32);
+      localRelX = clamp((ev.cursorX - cx) / radX, -1, 1);
+      localRelY = clamp((ev.cursorY - cy) / radY, -1, 1);
+    }
+    return {
+      x: clamp(localRelX * this.settings.gazeStrength, -1, 1),
+      y: clamp(localRelY * this.settings.gazeStrength, -1, 1),
+    };
+  }
+
+  /**
+   * Forward pointer telemetry to PetEngine for mouse-paw / click / scroll animations
+   * WITHOUT letting `@mofli/core`'s `input.pointer` clobber `state.look` with screen-center coords.
+   */
+  private sendPointerInputPreserveLook(
+    extra: {
+      button?: "left" | "right" | "middle";
+      pressed?: boolean;
+      scroll?: number;
+    } = {},
+  ) {
+    this.engine.handle(
       {
-        state: target,
-        intensity: isBurst ? 1.0 : 0.82,
-        tempo,
-        duration: 1.9,
+        type: "input.pointer",
+        point: this.lastPointer,
+        ...extra,
       },
       this.time,
     );
-    this.syncPropStateNotification();
+    // Re-assert authoritative gaze at the exact same timestamp so lookAt(time) sees zero jump.
+    this.engine.handle({ type: "look", value: this.currentLook }, this.time);
   }
 
-  private syncReactivePropForPointer() {
-    if (this.time < this.manualPropStateUntil || this.time - this.lastKeyAt < 1.6) {
-      return;
+  private enterIdleGlanceSmoothly() {
+    if (this.gazeMode === "idle") return;
+    this.gazeMode = "idle";
+    this.idleWakeAccum = 0;
+    // Seed idleGlance from current look (pre-divided by amplitude) for zero discontinuity on handoff
+    const sx = clamp(this.currentLook.x / GAZE_IDLE_AMPLITUDE, -0.94, 0.94);
+    const sy = clamp(this.currentLook.y / GAZE_IDLE_AMPLITUDE, -0.84, 0.84);
+    this.idleGlance.x = sx;
+    this.idleGlance.y = sy;
+    this.idleGlance.targetX = sx;
+    this.idleGlance.targetY = sy;
+    this.idleGlance.hold = 1.6 + Math.random() * 1.4;
+  }
+
+  private clearCannedPropStateForLiveInput(clearManual = false) {
+    if (!this.engine) return;
+    if (!clearManual && this.time < this.manualPropStateUntil) return;
+    if (clearManual) {
+      this.manualPropStateUntil = -10;
     }
-    const specs = this.engine.getPropStates();
-    const target = pickPropReactiveState(specs, "pointer");
-    if (!target) return;
-    this.engine.setPropState(
-      { state: target, intensity: 0.72, tempo: 1.0, duration: 1.4 },
-      this.time,
-    );
-    this.syncPropStateNotification();
+    this.pluginPropLease = null;
+    if (this.engine.getPropState(this.time, false).active) {
+      this.engine.clearPropState(this.time);
+      this.syncPropStateNotification();
+    }
+  }
+
+  private cancelAllPluginPulses() {
+    for (const pluginId of Array.from(this.pluginPulseTimers.keys())) {
+      this.clearPluginPulseTimers(pluginId);
+    }
   }
 
   feedInput(ev: GlobalInputEvent) {
@@ -1068,29 +1664,28 @@ export class DeskPetController {
 
       if (pressed) {
         this.interruptSequence();
+        this.cancelAllPluginPulses();
+        this.clearCannedPropStateForLiveInput(true);
         this.markActive();
         this.lastKeyAt = this.time;
         const nowMs = performance.now();
         this.recordKeystroke(nowMs);
         const kpm = this.computeKpm(nowMs);
 
-        // Drive Mofli 0.5.0 prop embodiment smoothly with typing rhythm
-        this.syncReactivePropForTyping(kpm);
-
-        // Whole-body mochi jolt + secondary mount spring bounce
+        // Crisp 1:1 elastic feedback per real keystroke (no synthetic loop lag after hands stop)
         if (signal.accent === "confirm" || signal.accent === "space") {
-          this.springs.impulse(0, 1.35, 0.25);
+          this.springs.impulse(0, 0.88, 0.16);
           this.engine.impulse(
             {
-              y: signal.accent === "confirm" ? 0.52 : 0.32,
-              squash: signal.accent === "confirm" ? 0.34 : 0.2,
+              y: signal.accent === "confirm" ? 0.36 : 0.22,
+              squash: signal.accent === "confirm" ? 0.24 : 0.14,
             },
             this.time,
           );
         } else {
-          const dir = signal.hand === "left" ? -0.35 : 0.35;
-          this.springs.impulse(dir, 0.45, dir * 0.4);
-          this.engine.impulse({ x: dir * 0.16, y: 0.14 }, this.time);
+          const dir = signal.hand === "left" ? -0.24 : 0.24;
+          this.springs.impulse(dir, 0.28, dir * 0.26);
+          this.engine.impulse({ x: dir * 0.11, y: 0.09 }, this.time);
         }
 
         // Thematic live cues for special props & typing milestones
@@ -1156,7 +1751,10 @@ export class DeskPetController {
         const milestone = formatMilestoneBadge(this.sessionKeyCount);
         if (milestone) {
           this.engine.react("happy", this.time, 1.35);
-          this.engine.impulse({ y: -1.5, squash: -0.45 }, this.time);
+          this.engine.hop(
+            { dx: (Math.random() - 0.5) * 0.35, height: 0.95, duration: 0.58 },
+            this.time,
+          );
           this.emitCueIfEnabled({
             kind: "badge",
             text: milestone,
@@ -1200,54 +1798,49 @@ export class DeskPetController {
         nextY - this.lastPointer.y,
       );
       this.lastPointer = { x: nextX, y: nextY };
-      if (delta > 0.022) {
-        this.lastPointerMoveAt = this.time;
-      }
-      this.engine.handle(
-        { type: "input.pointer", point: this.lastPointer },
-        this.time,
-      );
-      // Respect user gaze tracking toggle & strength relative to THIS pet's own position on screen
-      if (this.settings.trackGaze && delta > 0.008) {
-        let localRelX = ev.relX;
-        let localRelY = ev.relY;
-        if (
-          typeof ev.clientX === "number" &&
-          typeof ev.clientY === "number"
-        ) {
-          const rect = this.stageEl.getBoundingClientRect();
-          if (rect.width > 10 && rect.height > 10) {
-            const cx = rect.left + rect.width * 0.5;
-            const cy = rect.top + rect.height * 0.44;
-            const radX = Math.max(180, window.innerWidth * 0.28);
-            const radY = Math.max(160, window.innerHeight * 0.28);
-            localRelX = clamp((ev.clientX - cx) / radX, -1, 1);
-            localRelY = clamp((ev.clientY - cy) / radY, -1, 1);
+
+      const cursorGaze = this.computeCursorGaze(ev);
+      this.lastCursorGaze = cursorGaze;
+
+      if (this.settings.trackGaze) {
+        if (this.gazeMode === "idle") {
+          // Hysteresis: ignore tiny desk/hand micro-jitters while peacefully idle;
+          // re-engage pointer tracking once user makes an intentional cursor move.
+          if (this.time - this.lastRawPointerMoveAt > 1.2) {
+            this.idleWakeAccum = 0;
           }
-        } else if (
-          typeof ev.cursorX === "number" &&
-          typeof ev.cursorY === "number" &&
-          typeof window.screenX === "number" &&
-          window.outerWidth > 0
-        ) {
-          const cx = window.screenX + window.outerWidth * 0.5;
-          const cy = window.screenY + window.outerHeight * 0.44;
-          const radX = Math.max(240, (window.screen?.availWidth || 1440) * 0.32);
-          const radY = Math.max(200, (window.screen?.availHeight || 900) * 0.32);
-          localRelX = clamp((ev.cursorX - cx) / radX, -1, 1);
-          localRelY = clamp((ev.cursorY - cy) / radY, -1, 1);
+          this.lastRawPointerMoveAt = this.time;
+          this.idleWakeAccum += delta;
+          if (this.idleWakeAccum >= GAZE_IDLE_WAKE_ACCUM) {
+            this.gazeMode = "pointer";
+            this.idleWakeAccum = 0;
+            this.lastPointerMoveAt = this.time;
+            if (this.sequencePlayer.currentId?.startsWith("auto-")) {
+              this.sequencePlayer.stop();
+            }
+            this.currentLook = cursorGaze;
+          }
+        } else {
+          // Already engaged ("pointer" or "linger"): track smoothly all the way to a full stop,
+          // so the final 1-4px braking frames NEVER snap eyes back to screen center!
+          if (delta > 0.0025) {
+            this.gazeMode = "pointer";
+            this.lastPointerMoveAt = this.time;
+            if (this.sequencePlayer.currentId?.startsWith("auto-")) {
+              this.sequencePlayer.stop();
+            }
+          }
+          this.currentLook = cursorGaze;
         }
-        const gazeX = clamp(localRelX * this.settings.gazeStrength, -1, 1);
-        const gazeY = clamp(localRelY * this.settings.gazeStrength, -1, 1);
-        this.engine.handle(
-          { type: "look", value: { x: gazeX, y: gazeY } },
-          this.time,
-        );
-      } else if (!this.settings.trackGaze && !this.settings.autonomousLife) {
-        this.engine.handle({ type: "look", value: { x: 0, y: 0 } }, this.time);
+      } else if (!this.settings.autonomousLife) {
+        this.currentLook = { x: 0, y: 0 };
       }
+
+      this.sendPointerInputPreserveLook();
+
       if (delta > 0.022) {
-        this.syncReactivePropForPointer();
+        // Yield any canned prop loop immediately so mouse-hand tracking stays 1:1
+        this.clearCannedPropStateForLiveInput(false);
         // Keep pet awake while user uses computer, without starving autonomous life!
         this.markActive(false);
       }
@@ -1256,33 +1849,33 @@ export class DeskPetController {
 
     if (ev.kind === "mouse_down" || ev.kind === "mouse_up") {
       const pressed = ev.kind === "mouse_down";
-      this.engine.handle(
-        {
-          type: "input.pointer",
-          point: this.lastPointer,
-          button: ev.button,
-          pressed,
-        },
-        this.time,
-      );
+      if (pressed && this.settings.trackGaze) {
+        this.gazeMode = "pointer";
+        this.idleWakeAccum = 0;
+        this.lastPointerMoveAt = this.time;
+        this.currentLook = this.lastCursorGaze;
+      }
+      this.sendPointerInputPreserveLook({ button: ev.button, pressed });
       if (pressed) {
+        this.clearCannedPropStateForLiveInput(true);
         this.markActive();
-        this.springs.impulse(0.28, 0.5, 0.2);
-        this.engine.impulse({ y: 0.16, squash: 0.12 }, this.time);
+        this.springs.impulse(0.22, 0.36, 0.14);
+        this.engine.impulse({ y: 0.12, squash: 0.09 }, this.time);
       }
       return;
     }
 
     if (ev.kind === "mouse_scroll") {
-      this.engine.handle(
-        {
-          type: "input.pointer",
-          point: this.lastPointer,
-          scroll: clamp(ev.deltaY * 0.38, -1, 1),
-        },
-        this.time,
-      );
-      this.syncReactivePropForPointer();
+      if (this.settings.trackGaze) {
+        this.gazeMode = "pointer";
+        this.idleWakeAccum = 0;
+        this.lastPointerMoveAt = this.time;
+        this.currentLook = this.lastCursorGaze;
+      }
+      this.clearCannedPropStateForLiveInput(false);
+      this.sendPointerInputPreserveLook({
+        scroll: clamp(ev.deltaY * 0.38, -1, 1),
+      });
       this.markActive();
     }
   }
@@ -1348,26 +1941,51 @@ export class DeskPetController {
       return;
     }
 
-    // 1. Autonomous idle glancing when cursor is stationary or gaze tracking is disabled
-    // (Skipped when crowdControlled=true because PetCrowdCoordinator supplies peer-peeking gazeById)
-    const cursorStationary =
-      !this.settings.trackGaze || this.time - this.lastPointerMoveAt > 1.5;
+    // 1. Smooth 3-stage gaze lifecycle:
+    //    - 0 ~ 4.5s after mouse stops: steadily hold cursor gaze ("pointer")
+    //    - 4.5 ~ 14s: gently relax neck halfway toward front ("linger")
+    //    - > 14s (and > 6s since last key): seamless handoff into slow, calm idle glances ("idle")
+    const sincePointer = this.time - this.lastPointerMoveAt;
+    const sinceKey = this.time - this.lastKeyAt;
+    const readyForIdleGlance =
+      !this.settings.trackGaze ||
+      (sincePointer > GAZE_ENTER_IDLE_SEC && sinceKey > 6.0);
+
     if (
       !this.crowdControlled &&
-      cursorStationary &&
       !this.stageHovering &&
       this.pointerId === null &&
       !this.sequencePlayer.active
     ) {
-      const g = stepIdleGlance(this.idleGlance, dt);
-      this.engine.handle({ type: "look", value: { x: g.x, y: g.y } }, this.time);
+      if (readyForIdleGlance) {
+        this.enterIdleGlanceSmoothly();
+        const g = stepIdleGlance(this.idleGlance, dt * GAZE_IDLE_PACE_SCALE);
+        this.applyLook(g.x * GAZE_IDLE_AMPLITUDE, g.y * GAZE_IDLE_AMPLITUDE);
+      } else if (
+        this.settings.trackGaze &&
+        sincePointer > GAZE_HOLD_AFTER_STOP_SEC
+      ) {
+        this.gazeMode = "linger";
+        const relaxX = this.lastCursorGaze.x * 0.42;
+        const relaxY = this.lastCursorGaze.y * 0.42;
+        const k = 1 - Math.exp(-0.85 * dt);
+        const nextX = this.currentLook.x + (relaxX - this.currentLook.x) * k;
+        const nextY = this.currentLook.y + (relaxY - this.currentLook.y) * k;
+        if (
+          Math.hypot(nextX - this.currentLook.x, nextY - this.currentLook.y) >
+          0.001
+        ) {
+          this.applyLook(nextX, nextY);
+        }
+      }
     }
 
-    // 2. Spontaneous mini-vignettes during quiet companionship (never interrupts typing!)
+    // 2. Spontaneous mini-vignettes during quiet companionship (never interrupts typing or active mouse!)
     if (
       !this.sequencePlayer.active &&
       this.time >= this.nextAutonomousAt &&
-      this.time - this.lastKeyAt > 5.0 &&
+      sinceKey > 8.0 &&
+      (!this.settings.trackGaze || sincePointer > GAZE_VIGNETTE_IDLE_SEC) &&
       this.time > this.manualPropStateUntil &&
       this.pointerId === null
     ) {
@@ -1378,7 +1996,7 @@ export class DeskPetController {
         this.settings.visualCues,
       );
       this.sequencePlayer.play(seq, this.time);
-      this.scheduleNextAutonomous(12, 20);
+      this.scheduleNextAutonomous(18, 30);
     }
   }
 
@@ -1397,6 +2015,29 @@ export class DeskPetController {
     this.renderer.render(composed);
   }
 
+  private stepAmbientEnergySignal(dt: number) {
+    if (!this.engine) return;
+    // Let plugins own `energy` whenever any plugin explicitly sets it
+    for (const bucket of this.pluginSignals.values()) {
+      if (bucket.has("energy")) return;
+    }
+    const sinceKey = this.time - this.lastKeyAt;
+    const recentKpm =
+      sinceKey < 4.5 ? this.computeKpm(performance.now()) : 0;
+    const target =
+      this.isPrivacyActive() || this.manualSleeping || this.autoSleeping
+        ? 0
+        : clamp(recentKpm / 210, 0, 1);
+    const rate = target > this.ambientEnergy ? 4.2 : 1.4;
+    const next =
+      this.ambientEnergy +
+      (target - this.ambientEnergy) * (1 - Math.exp(-rate * dt));
+    if (Math.abs(next - this.ambientEnergy) > 0.004) {
+      this.ambientEnergy = next;
+      this.engine.setSignal("energy", this.ambientEnergy);
+    }
+  }
+
   private tick = (nowMs: number) => {
     if (this.dead) return;
     const dt = this.lastMs
@@ -1406,8 +2047,10 @@ export class DeskPetController {
 
     if (!this.paused) {
       this.time += dt;
+      this.pruneExpiredPluginAccessories();
       this.sequencePlayer.advance(this.time, this.dispatchSequenceStep);
       this.stepAutonomousLife(dt);
+      this.stepAmbientEnergySignal(dt);
       this.renderFrame(dt);
 
       if (nowMs - this.lastHudNotify > 260) {
@@ -1426,6 +2069,9 @@ export class DeskPetController {
     if (this.demoPrivacyTimer !== null) {
       window.clearTimeout(this.demoPrivacyTimer);
       this.demoPrivacyTimer = null;
+    }
+    for (const pluginId of Array.from(this.pluginPulseTimers.keys())) {
+      this.clearPluginPulseTimers(pluginId);
     }
     this.sequencePlayer.stop();
     this.abort.abort();

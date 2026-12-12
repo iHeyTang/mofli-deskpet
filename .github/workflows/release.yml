@@ -1,4 +1,4 @@
-name: Release Mofli Deskpet
+name: Release Mofli
 
 on:
   push:
@@ -96,20 +96,30 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
-          releaseName: "Mofli Deskpet __VERSION__"
+          releaseName: "Mofli __VERSION__"
           releaseBody: |
-            ## Mofli Deskpet
+            ## 更新亮点
 
-            基于 Mofli 引擎构建的跨平台毛绒桌宠猫，支持全局键鼠实时联动、漂浮键帽、自定义外观与 `@mofli/studio` 配置导入。
+            ### ✨ 全面升级至 Mofli `0.6.0` 引擎
+            - **自定义声明式眼眸（6 款内置）**：新增「眼眸」饰品分类（果冻星眸、琥珀猫眼、毛绒纽扣眼、闪耀星星眼、赛博 LED 目镜、颜文字线眼），支持自动眨眼、瞳孔跟随与主题色微调，并可与眼镜叠加佩戴。
+            - **多色身体渐变 & 质感精调滑杆**：内置 8 款精选线性/径向渐变与自定义起终色，同步作用于毛茸茸、丝绒、羊毛毡、软陶等全材质及 3D 小爪；支持实时调节毛绒蓬松度、柔光光泽、立体阴影与轮廓描边。
+            - **柔性骨骼链新饰品 & 实时信号联动**：新增「摇摆狐狸尾」「飘逸双丝带」「信号能量天线」，打字手速（KPM）或插件运行时信号 `custom.energy` 可实时驱动天线脉冲变色。
+            - **主动跳跃动作 & 多宠软体互动**：支持最多 5 只桌面伙伴同屏互动（贴贴挤压、互相偷瞄、蓄力跳跃打招呼），支持云朵/饭团/吐司/小幽灵/猫耳团/毛绒星等 6 款创意轮廓与 13 款桌面道具。
 
-            ### 下载说明
-            - **macOS (Apple Silicon M1/M2/M3/M4)**：下载 `*_aarch64.dmg`
-            - **macOS (Intel)**：下载 `*_x64.dmg`
-            - **Windows (64-bit)**：下载 `*_x64-setup.exe` 或 `*_x64_en-US.msi`
+            ### 🧩 全新桌面插件中心 & 官网工坊/仓库无缝同步
+            - **轻量插件体系 + 本地 HTTP / MCP 网关**：支持从 [Mofli 官网社区](https://mofli.superun.yun/community) 一键热装下班倒计时、番茄专注、喝水护眼、轻便签、发薪日计薪、AI Agent 状态联动等官方及第三方插件；新增 `ctx.pet.hop` / `setLocomotion` / `setSignal` 0.6 动作与信号 API。
+            - **AI 捏宠工坊与个人云端仓库联动**：支持从 [Mofli AI 捏宠工坊](https://mofli.superun.yun/studio) 一键导入原创形象、饰品与道具到桌面（替换主宠或作为新伙伴加入）。
 
-            ### macOS 首次使用提示
-            - 若安装包尚未配置 Apple 公证签名，首次打开前可在终端运行 `xattr -cr "/Applications/Mofli Deskpet.app"` 后双击启动。
-            - 如需响应全局键盘按键，请在「系统设置 → 隐私与安全性 → 输入监控」中勾选 **Mofli Deskpet**（仅读取按键物理位置，绝不记录输入字符，密码输入框自动静默）。
+            ---
+
+            ### 安装包下载
+            - **macOS (Apple Silicon M1–M4)**：`Mofli_*_aarch64.dmg`
+            - **macOS (Intel)**：`Mofli_*_x64.dmg`
+            - **Windows (64-bit)**：`Mofli_*_x64-setup.exe`（推荐）或 `Mofli_*_x64_en-US.msi`
+
+            ### 首次使用提示
+            - **macOS**：当前开源版本暂未配置 Apple 公证签名，拖入 `/Applications` 后如提示无法验证，可在终端执行一次 `xattr -cr "/Applications/Mofli.app"` 后双击启动。如需响应全局键盘，请在「系统设置 → 隐私与安全性 → 输入监控」勾选 **Mofli**（仅读取物理键位，绝不记录输入文本，密码框自动捂眼暂停监听）。
+            - **Windows**：如遇 SmartScreen 提示，点击「更多信息」→「仍要运行」即可。
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}

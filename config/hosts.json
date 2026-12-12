@@ -1,0 +1,32 @@
+{
+  "website": {
+    "origin": "https://mofli.superun.yun",
+    "downloadPath": "/#download",
+    "studioPath": "/studio",
+    "communityPath": "/community",
+    "vaultPath": "/vault",
+    "studioAllowedOriginSuffixes": [
+      ".superun.yun",
+      ".superun.com"
+    ]
+  },
+  "cloud": {
+    "origin": "https://bmxaerprx0579oe00rkq.db.superun.com",
+    "functionsPrefix": "/functions/v1",
+    "functionEnvPrefix": "prod-",
+    "appsFunction": "apps",
+    "studioCreationsFunction": "studio-creations",
+    "productSlug": "mofli-deskpet"
+  },
+  "cdn": {
+    "downloadHosts": [
+      "c.ux-cdn.com"
+    ]
+  },
+  "fallback": {
+    "githubRepo": "iHeyTang/mofli-deskpet",
+    "githubApiOrigin": "https://api.github.com",
+    "githubWebOrigin": "https://github.com",
+    "jsdelivrOrigin": "https://data.jsdelivr.com"
+  }
+}

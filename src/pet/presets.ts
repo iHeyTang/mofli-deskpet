@@ -1,6 +1,8 @@
 import {
+  DEFAULT_SURFACE_PARAMS,
   PetRegistry,
   sanitizeCreatureBundle,
+  sanitizeSkinSurfaceStyle,
   type Attachment,
   type AttachmentInstance,
   type CreatureBundle,
@@ -8,13 +10,17 @@ import {
   type PetEngine,
   type RigConfig,
   type Skin,
+  type SkinSurfaceStyle,
+  type SurfaceGradient,
   type SurfaceMark,
+  type SurfaceParams,
 } from "@mofli/core";
 import {
   DESK_PROP_THEMES,
   beanSkin,
   bloubSkin,
   characterPresets,
+  customEyes,
   declarativeAttachments,
   defineDeskLaptop,
   defineDeskSetup,
@@ -32,6 +38,7 @@ import {
   type BodyMaterial,
 } from "@mofli/grove/rigs/bloub";
 import type {
+  AttachmentColorMap,
   AttachmentParamMap,
   BaseSkinId,
   BuddyProfile,
@@ -42,6 +49,11 @@ import type {
   EyeStyle,
   SavedAppearancePreset,
 } from "../types.js";
+import {
+  compileSyncedVaultAttachment,
+  findSyncedVaultAttachment,
+  registerSyncedVaultIntoRegistry,
+} from "./vault.js";
 
 export const BASE_SKIN_OPTIONS: readonly {
   id: BaseSkinId;
@@ -142,6 +154,7 @@ export function matchDeclarativeShapeId(
 export const EYE_STYLE_OPTIONS: readonly { id: EyeStyle; label: string }[] = [
   { id: "solid", label: "实心眼" },
   { id: "socket", label: "眼眶眼" },
+  { id: "none", label: "无原生眼" },
 ];
 
 export const MATERIAL_OPTIONS: readonly { id: BodyMaterial; label: string }[] = [
@@ -176,6 +189,135 @@ export const BODY_COLOR_SWATCHES: readonly { hex: string; label: string }[] = [
     hex: c.hex,
     label: COLOR_ZH_NAMES[c.id] ?? c.name,
   })),
+];
+
+export interface SurfaceGradientPreset {
+  id: string;
+  label: string;
+  gradient: SurfaceGradient;
+  previewCss: string;
+}
+
+/** Curated Mofli 0.6.0 multi-stop linear & radial body gradients (work on matte SVG + WebGL2 materials + paws). */
+export const SURFACE_GRADIENT_PRESETS: readonly SurfaceGradientPreset[] = [
+  {
+    id: "peach-cream",
+    label: "蜜桃奶盖",
+    gradient: {
+      kind: "linear",
+      angle: 115,
+      stops: [
+        { offset: 0, color: "#ff9e9e" },
+        { offset: 1, color: "#fff0d6" },
+      ],
+    },
+    previewCss: "linear-gradient(135deg, #ff9e9e, #fff0d6)",
+  },
+  {
+    id: "sunset-citrus",
+    label: "落日橘糖",
+    gradient: {
+      kind: "linear",
+      angle: 130,
+      stops: [
+        { offset: 0, color: "#f59e0b" },
+        { offset: 1, color: "#ec4899" },
+      ],
+    },
+    previewCss: "linear-gradient(135deg, #f59e0b, #ec4899)",
+  },
+  {
+    id: "aurora-sky",
+    label: "极光晴空",
+    gradient: {
+      kind: "linear",
+      angle: 135,
+      stops: [
+        { offset: 0, color: "#60a5fa" },
+        { offset: 1, color: "#a78bfa" },
+      ],
+    },
+    previewCss: "linear-gradient(135deg, #60a5fa, #a78bfa)",
+  },
+  {
+    id: "mint-soda",
+    label: "薄荷苏打",
+    gradient: {
+      kind: "linear",
+      angle: 120,
+      stops: [
+        { offset: 0, color: "#34d399" },
+        { offset: 1, color: "#38bdf8" },
+      ],
+    },
+    previewCss: "linear-gradient(135deg, #34d399, #38bdf8)",
+  },
+  {
+    id: "matcha-milk",
+    label: "抹茶牛奶",
+    gradient: {
+      kind: "linear",
+      angle: 90,
+      stops: [
+        { offset: 0, color: "#549e67" },
+        { offset: 1, color: "#eaf4d3" },
+      ],
+    },
+    previewCss: "linear-gradient(180deg, #549e67, #eaf4d3)",
+  },
+  {
+    id: "berry-velvet",
+    label: "莓果奶霜",
+    gradient: {
+      kind: "radial",
+      center: { x: 0, y: -0.16 },
+      radius: 1.15,
+      stops: [
+        { offset: 0, color: "#f9a8d4" },
+        { offset: 1, color: "#9333ea" },
+      ],
+    },
+    previewCss: "radial-gradient(circle at 45% 35%, #f9a8d4, #9333ea)",
+  },
+  {
+    id: "midnight-nebula",
+    label: "午夜星云",
+    gradient: {
+      kind: "radial",
+      center: { x: -0.1, y: -0.18 },
+      radius: 1.2,
+      stops: [
+        { offset: 0, color: "#4f46e5" },
+        { offset: 0.6, color: "#1e1b4b" },
+        { offset: 1, color: "#0f172a" },
+      ],
+    },
+    previewCss: "radial-gradient(circle at 40% 32%, #4f46e5, #1e1b4b 62%, #0f172a)",
+  },
+  {
+    id: "caramel-latte",
+    label: "焦糖拿铁",
+    gradient: {
+      kind: "linear",
+      angle: 90,
+      stops: [
+        { offset: 0, color: "#c97b42" },
+        { offset: 1, color: "#f5e3cc" },
+      ],
+    },
+    previewCss: "linear-gradient(180deg, #c97b42, #f5e3cc)",
+  },
+];
+
+export const ACCESSORY_COLOR_SWATCHES: readonly { hex: string; label: string }[] = [
+  { hex: "#6ca6ff", label: "星河蓝" },
+  { hex: "#f7c244", label: "琥珀金" },
+  { hex: "#fb7185", label: "草莓粉" },
+  { hex: "#a78bfa", label: "星云紫" },
+  { hex: "#34d399", label: "薄荷绿" },
+  { hex: "#38e8ff", label: "赛博青" },
+  { hex: "#f08a4b", label: "落日橘" },
+  { hex: "#23252c", label: "炭墨黑" },
 ];
 
 const OFFICIAL_PRESET_ZH_NAMES: Record<string, string> = {
@@ -260,10 +402,20 @@ const ACCESSORY_NAMES: Record<string, string> = {
   "orbit-stars": "星光环绕",
   "music-notes": "飘浮音符",
   "orbit-hearts": "爱心环绕",
+  "kitsune-tail": "摇摆狐狸尾",
+  "flowing-ribbon": "飘逸双丝带",
+  "signal-antenna": "信号能量天线",
+  "eyes-sparkle": "果冻星眸",
+  "eyes-cat": "琥珀猫眼",
+  "eyes-button": "毛绒纽扣眼",
+  "eyes-star": "闪耀星星眼",
+  "eyes-visor": "赛博 LED 目镜",
+  "eyes-kaomoji": "颜文字线眼",
 };
 
 export type AccessoryCategoryId =
   | "all"
+  | "custom-eyes"
   | "pattern"
   | "crown"
   | "sides"
@@ -277,6 +429,7 @@ export const ACCESSORY_CATEGORIES: readonly {
   label: string;
 }[] = [
   { id: "all", label: "全部" },
+  { id: "custom-eyes", label: "眼眸" },
   { id: "pattern", label: "花纹" },
   { id: "crown", label: "头顶" },
   { id: "sides", label: "耳翼" },
@@ -291,9 +444,11 @@ export interface ToggleableAccessory {
   label: string;
   mount: string;
   category: Exclude<AccessoryCategoryId, "all">;
+  defaultColor?: string;
 }
 
-function categoryForMount(mount: string): Exclude<AccessoryCategoryId, "all"> {
+export function categoryForMount(mount: string): Exclude<AccessoryCategoryId, "all"> {
+  if (mount === "face.eyes") return "custom-eyes";
   if (mount === "body.pattern") return "pattern";
   if (mount === "head.crown") return "crown";
   if (mount === "head.sides") return "sides";
@@ -304,20 +459,30 @@ function categoryForMount(mount: string): Exclude<AccessoryCategoryId, "all"> {
 }
 
 const ALL_WEARABLE_ENTRIES = [
+  ...customEyes,
   ...parts,
   ...declarativeAttachments.filter(
     (entry) => entry.attachment.mount !== "character.prop",
   ),
 ];
 
-/** All 54 wearable accessories from @mofli/grove@0.5.0 (53 classic + star-halo). */
+/** All 63 wearable accessories from @mofli/grove@0.6.0 (6 custom eyes + 53 classic + 4 declarative wearables). */
 export const ALL_ACCESSORIES: readonly ToggleableAccessory[] =
   ALL_WEARABLE_ENTRIES.map((entry) => ({
     id: entry.attachment.id,
     label: ACCESSORY_NAMES[entry.attachment.id] ?? entry.name,
     mount: entry.attachment.mount,
     category: categoryForMount(entry.attachment.mount),
+    ...(entry.attachment.defaultColor
+      ? { defaultColor: entry.attachment.defaultColor }
+      : {}),
   }));
+
+const accessoryMetaById = new Map(ALL_ACCESSORIES.map((a) => [a.id, a]));
+
+export function getAccessoryMeta(id: string): ToggleableAccessory | undefined {
+  return accessoryMetaById.get(id);
+}
 
 export const PROP_STATE_ZH_NAMES: Record<string, string> = {
   idle: "静置待机",
@@ -436,7 +601,19 @@ export function resolveDeskPropAttachment(
     });
   }
 
-  return deskPropById.get(settings.propId) ?? null;
+  const builtin = deskPropById.get(settings.propId);
+  if (builtin) return builtin;
+
+  const synced = findSyncedVaultAttachment(settings.propId);
+  if (synced && synced.kind === "prop") {
+    if (synced.mode === "declarative") {
+      return compileSyncedVaultAttachment(synced);
+    }
+    if (synced.builtinId) {
+      return deskPropById.get(synced.builtinId) ?? null;
+    }
+  }
+  return null;
 }
 
 export const FLUFFY_CAT_PRESETS: readonly CharacterPreset[] = [
@@ -575,8 +752,9 @@ export function resolveExclusiveAttachments(ids: readonly string[]): string[] {
   const kept: string[] = [];
   for (let i = ids.length - 1; i >= 0; i--) {
     const id = ids[i]!;
-    const mount = wearableMountById.get(id);
-    if (!mount || usedMounts.has(mount)) continue;
+    const mount =
+      wearableMountById.get(id) ?? findSyncedVaultAttachment(id)?.mount;
+    if (!mount || mount === "character.prop" || usedMounts.has(mount)) continue;
     usedMounts.add(mount);
     kept.unshift(id);
   }
@@ -649,6 +827,7 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   eyeStyle: "solid",
   material: "fluffy",
   bodyColor: "#d97a43",
+  surfaceStyle: null,
   propId: "desk-workstation",
   deskTheme: "retro",
   propSize: 1.0,
@@ -666,6 +845,7 @@ export const DEFAULT_SETTINGS: DeskSettings = {
   autoCheckUpdates: true,
   attachments: ["cat-ears", "whiskers", "bell-collar"],
   attachmentParams: {},
+  attachmentColors: {},
   customConfig: null,
   customBundle: null,
   savedPresets: [],
@@ -674,7 +854,9 @@ export const DEFAULT_SETTINGS: DeskSettings = {
 const STORAGE_KEY = "mofli.deskpet.settings.v1";
 
 export function createDeskRegistry(): PetRegistry {
-  return new PetRegistry().registerPacks(grovePack);
+  const registry = new PetRegistry().registerPacks(grovePack);
+  registerSyncedVaultIntoRegistry(registry);
+  return registry;
 }
 
 export function findPreset(id: string): CharacterPreset | undefined {
@@ -701,6 +883,508 @@ function paperColorForBody(hex: string, fallback = "#fffdf9"): string {
 
 export function hasCustomImport(settings: DeskSettings): boolean {
   return Boolean(settings.customBundle || settings.customConfig);
+}
+
+export function isPropAttachmentId(
+  id: string,
+  customBundle?: CreatureBundle | null,
+): boolean {
+  if (VALID_PROP_IDS.has(id) || deskPropById.has(id)) return true;
+  const synced = findSyncedVaultAttachment(id);
+  if (synced) return synced.mount === "character.prop" || synced.kind === "prop";
+  const inline = customBundle?.attachments?.find((a) => a.id === id);
+  if (inline) return inline.mount === "character.prop";
+  return false;
+}
+
+export function getAttachmentMountForSettings(
+  id: string,
+  customBundle?: CreatureBundle | null,
+): string | null {
+  const builtinMount = wearableMountById.get(id);
+  if (builtinMount) return builtinMount;
+  const synced = findSyncedVaultAttachment(id);
+  if (synced) return synced.mount;
+  const inline = customBundle?.attachments?.find((a) => a.id === id);
+  if (inline) return inline.mount;
+  if (VALID_PROP_IDS.has(id) || deskPropById.has(id)) return "character.prop";
+  return null;
+}
+
+/** Return active non-prop wearable attachment IDs for both built-in and imported custom pets. */
+export function getActiveWearableIds(settings: DeskSettings): string[] {
+  const customConfig = settings.customBundle?.config ?? settings.customConfig;
+  if (!customConfig) {
+    return settings.attachments;
+  }
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const ref of customConfig.attachments ?? []) {
+    const id = ref.type || ref.id;
+    if (!id || isPropAttachmentId(id, settings.customBundle)) continue;
+    if (!seen.has(id)) {
+      seen.add(id);
+      list.push(id);
+    }
+  }
+  return list;
+}
+
+/** Return the inline prop ID inside customBundle/customConfig when overriding settings.propId. */
+export function getImportedInlinePropId(settings: DeskSettings): string | null {
+  const customConfig = settings.customBundle?.config ?? settings.customConfig;
+  if (!customConfig) return null;
+  for (const ref of customConfig.attachments ?? []) {
+    const id = ref.type || ref.id;
+    if (id && isPropAttachmentId(id, settings.customBundle)) {
+      return id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Promote known built-in props in an imported CreatureBundle to `settings.propId`
+ * (unlocking desk theme, keyboard/mouse toggles, and prop switching) while preserving
+ * unique inline custom props, custom wearables, silhouette, and markings.
+ */
+export function normalizeImportedBundleForSettings(
+  bundle: CreatureBundle,
+  baseSettings: DeskSettings,
+): {
+  bundle: CreatureBundle;
+  propId: DeskPropId;
+  attachments: string[];
+  attachmentColors: AttachmentColorMap;
+  bodyColor: string;
+  material: BodyMaterial;
+  eyeStyle: EyeStyle;
+  surfaceStyle: SkinSurfaceStyle | null;
+} {
+  const nextBundle = structuredClone(bundle);
+  const skin = nextBundle.config.skin;
+  const inlineIds = new Set((nextBundle.attachments ?? []).map((a) => a.id));
+
+  let resolvedPropId: DeskPropId = baseSettings.propId;
+  const keptRefs: PetConfig["attachments"] = [];
+  const wearableIds: string[] = [];
+  const wearableColors: AttachmentColorMap = {};
+
+  for (const ref of nextBundle.config.attachments ?? []) {
+    const id = ref.type || ref.id;
+    if (!id) continue;
+
+    const isKnownBuiltinProp =
+      (VALID_PROP_IDS.has(id) || deskPropById.has(id)) && !inlineIds.has(id);
+    if (isKnownBuiltinProp) {
+      resolvedPropId = id;
+      continue;
+    }
+
+    keptRefs.push(ref);
+    if (!isPropAttachmentId(id, nextBundle)) {
+      wearableIds.push(id);
+      if (typeof ref.color === "string" && ref.color.trim()) {
+        wearableColors[id] = ref.color.trim();
+      }
+    }
+  }
+
+  nextBundle.config.attachments = keptRefs;
+
+  const rawEyes = skin?.variants?.eyes;
+  const resolvedEyeStyle: EyeStyle =
+    rawEyes === "socket" || rawEyes === "none" ? rawEyes : "solid";
+  const resolvedSurface = skin?.surface
+    ? (sanitizeSkinSurfaceStyle(skin.surface, skin?.colors?.body || baseSettings.bodyColor).surface ?? null)
+    : null;
+
+  return {
+    bundle: nextBundle,
+    propId: resolvedPropId,
+    attachments: wearableIds,
+    attachmentColors: wearableColors,
+    bodyColor: skin?.colors?.body || baseSettings.bodyColor,
+    material:
+      (skin?.variants?.material as BodyMaterial | undefined) ||
+      baseSettings.material,
+    eyeStyle: resolvedEyeStyle,
+    surfaceStyle: resolvedSurface,
+  };
+}
+
+function mutateCustomAttachments(
+  settings: DeskSettings,
+  mutate: (
+    refs: PetConfig["attachments"],
+    bundle: CreatureBundle | null,
+  ) => PetConfig["attachments"],
+): DeskSettings {
+  if (settings.customBundle) {
+    const nextBundle = structuredClone(settings.customBundle);
+    nextBundle.config.attachments = mutate(
+      nextBundle.config.attachments ?? [],
+      nextBundle,
+    );
+    const next: DeskSettings = {
+      ...settings,
+      customBundle: nextBundle,
+    };
+    return {
+      ...next,
+      attachments: getActiveWearableIds(next),
+    };
+  }
+  if (settings.customConfig) {
+    const nextConfig = structuredClone(settings.customConfig);
+    nextConfig.attachments = mutate(nextConfig.attachments ?? [], null);
+    const next: DeskSettings = {
+      ...settings,
+      customConfig: nextConfig,
+    };
+    return {
+      ...next,
+      attachments: getActiveWearableIds(next),
+    };
+  }
+  return settings;
+}
+
+/** Toggle a wearable accessory while preserving any imported custom pet body/design/prop. */
+export function toggleAccessoryOnSettings(
+  settings: DeskSettings,
+  accId: string,
+  forceEquip = false,
+): DeskSettings {
+  if (hasCustomImport(settings)) {
+    return mutateCustomAttachments(settings, (refs, bundle) => {
+      const exists = refs.some((r) => (r.type || r.id) === accId);
+      if (exists && !forceEquip) {
+        return refs.filter((r) => (r.type || r.id) !== accId);
+      }
+      const targetMount = getAttachmentMountForSettings(accId, bundle);
+      const filtered = refs.filter((r) => {
+        const id = r.type || r.id;
+        if (!id || id === accId) return false;
+        if (!targetMount) return true;
+        const m = getAttachmentMountForSettings(id, bundle);
+        return !m || m === "character.prop" || m !== targetMount;
+      });
+      const synced = findSyncedVaultAttachment(accId);
+      if (
+        bundle &&
+        synced &&
+        synced.mode === "declarative" &&
+        synced.attachment
+      ) {
+        const inlineList = [...(bundle.attachments ?? [])].filter(
+          (a) => a.id !== synced.attachment!.id,
+        );
+        inlineList.push(structuredClone(synced.attachment));
+        bundle.attachments = inlineList;
+      }
+      filtered.push({ id: accId, type: accId, version: 1 });
+      return filtered;
+    });
+  }
+
+  const exists = settings.attachments.includes(accId);
+  const nextList =
+    exists && !forceEquip
+      ? settings.attachments.filter((id) => id !== accId)
+      : resolveExclusiveAttachments([
+          ...settings.attachments.filter((id) => id !== accId),
+          accId,
+        ]);
+  return {
+    ...settings,
+    presetId: "custom",
+    attachments: nextList,
+  };
+}
+
+/** Clear all wearable accessories while preserving an imported custom pet's body & desk prop. */
+export function clearAccessoriesOnSettings(
+  settings: DeskSettings,
+): DeskSettings {
+  if (hasCustomImport(settings)) {
+    const next = mutateCustomAttachments(settings, (refs, bundle) =>
+      refs.filter((r) => {
+        const id = r.type || r.id;
+        return Boolean(id && isPropAttachmentId(id, bundle));
+      }),
+    );
+    return { ...next, attachments: [], attachmentParams: {} };
+  }
+  return {
+    ...settings,
+    presetId: "custom",
+    attachments: [],
+    attachmentParams: {},
+  };
+}
+
+/** Switch desk prop cleanly on both built-in and imported custom pets. */
+export function setDeskPropOnSettings(
+  settings: DeskSettings,
+  propId: DeskPropId,
+): DeskSettings {
+  if (hasCustomImport(settings)) {
+    const stripped = mutateCustomAttachments(settings, (refs, bundle) =>
+      refs.filter((r) => {
+        const id = r.type || r.id;
+        return !(id && isPropAttachmentId(id, bundle));
+      }),
+    );
+    return { ...stripped, propId };
+  }
+  return { ...settings, propId };
+}
+
+/** Read the effective Mofli 0.6.0 SkinSurfaceStyle for either built-in or imported custom pets. */
+export function getActiveSurfaceStyle(
+  settings: DeskSettings,
+): SkinSurfaceStyle | null {
+  const customSkin =
+    settings.customBundle?.config?.skin ?? settings.customConfig?.skin;
+  const raw = customSkin ? customSkin.surface : settings.surfaceStyle;
+  return raw ? structuredClone(raw) : null;
+}
+
+/** Read effective per-attachment accent color overrides for either built-in or imported pets. */
+export function getActiveAttachmentColors(
+  settings: DeskSettings,
+): AttachmentColorMap {
+  const customConfig = settings.customBundle?.config ?? settings.customConfig;
+  if (!customConfig) {
+    return { ...(settings.attachmentColors ?? {}) };
+  }
+  const out: AttachmentColorMap = {};
+  for (const ref of customConfig.attachments ?? []) {
+    const id = ref.type || ref.id;
+    if (id && typeof ref.color === "string" && ref.color.trim()) {
+      out[id] = ref.color.trim();
+    }
+  }
+  return out;
+}
+
+function cleanSurfaceStyle(
+  style: SkinSurfaceStyle | null | undefined,
+): SkinSurfaceStyle | null {
+  if (!style) return null;
+  const out: SkinSurfaceStyle = {};
+  if (style.gradient && style.gradient.stops.length >= 2) {
+    out.gradient = structuredClone(style.gradient);
+  }
+  if (style.params) {
+    const p: SurfaceParams = {};
+    if (
+      typeof style.params.detail === "number" &&
+      Math.abs(style.params.detail - DEFAULT_SURFACE_PARAMS.detail) > 0.01
+    ) {
+      p.detail = Math.round(style.params.detail * 100) / 100;
+    }
+    if (
+      typeof style.params.fluff === "number" &&
+      Math.abs(style.params.fluff - DEFAULT_SURFACE_PARAMS.fluff) > 0.01
+    ) {
+      p.fluff = Math.round(style.params.fluff * 100) / 100;
+    }
+    if (
+      typeof style.params.sheen === "number" &&
+      Math.abs(style.params.sheen - DEFAULT_SURFACE_PARAMS.sheen) > 0.01
+    ) {
+      p.sheen = Math.round(style.params.sheen * 100) / 100;
+    }
+    if (
+      typeof style.params.shading === "number" &&
+      Math.abs(style.params.shading - DEFAULT_SURFACE_PARAMS.shading) > 0.01
+    ) {
+      p.shading = Math.round(style.params.shading * 100) / 100;
+    }
+    if (
+      typeof style.params.outlineWidth === "number" &&
+      style.params.outlineWidth > 0.05
+    ) {
+      p.outlineWidth = Math.round(style.params.outlineWidth * 10) / 10;
+      if (style.params.outlineColor) {
+        p.outlineColor = style.params.outlineColor;
+      }
+    }
+    if (Object.keys(p).length > 0) out.params = p;
+  }
+  return out.gradient || out.params ? out : null;
+}
+
+/** Set or clear per-attachment accent color (e.g. custom eye iris / ribbon / tail). */
+export function setAttachmentColorOnSettings(
+  settings: DeskSettings,
+  accId: string,
+  color: string | null,
+): DeskSettings {
+  const cleanColor =
+    typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color.trim())
+      ? color.trim().toLowerCase()
+      : null;
+
+  if (hasCustomImport(settings)) {
+    const next = mutateCustomAttachments(settings, (refs) =>
+      refs.map((ref) => {
+        if ((ref.type || ref.id) !== accId) return ref;
+        const copy = { ...ref };
+        if (cleanColor) copy.color = cleanColor;
+        else delete copy.color;
+        return copy;
+      }),
+    );
+    const nextColors = { ...(next.attachmentColors ?? {}) };
+    if (cleanColor) nextColors[accId] = cleanColor;
+    else delete nextColors[accId];
+    return { ...next, attachmentColors: nextColors };
+  }
+
+  const nextColors = { ...(settings.attachmentColors ?? {}) };
+  if (cleanColor) nextColors[accId] = cleanColor;
+  else delete nextColors[accId];
+  return {
+    ...settings,
+    presetId: "custom",
+    attachmentColors: nextColors,
+  };
+}
+
+/** Set or clear Mofli 0.6.0 body gradient while preserving surface material sliders. */
+export function setSurfaceGradientOnSettings(
+  settings: DeskSettings,
+  gradient: SurfaceGradient | null,
+): DeskSettings {
+  const prevSurf = getActiveSurfaceStyle(settings);
+  const nextSurf = cleanSurfaceStyle({
+    ...(prevSurf?.params ? { params: prevSurf.params } : {}),
+    ...(gradient ? { gradient: structuredClone(gradient) } : {}),
+  });
+  const leadColor = gradient?.stops?.[0]?.color;
+  return setStyleTraitOnSettings(settings, {
+    ...(leadColor ? { bodyColor: leadColor } : {}),
+    surfaceStyle: nextSurf,
+    preserveGradientOnBodyColor: Boolean(gradient),
+  });
+}
+
+/** Update or reset Mofli 0.6.0 parametric surface sliders (fluff/detail/sheen/shading/outline). */
+export function setSurfaceParamsOnSettings(
+  settings: DeskSettings,
+  patch: Partial<SurfaceParams> | null,
+): DeskSettings {
+  const prevSurf = getActiveSurfaceStyle(settings);
+  const nextParams =
+    patch === null
+      ? undefined
+      : { ...(prevSurf?.params ?? {}), ...patch };
+  const nextSurf = cleanSurfaceStyle({
+    ...(prevSurf?.gradient ? { gradient: prevSurf.gradient } : {}),
+    ...(nextParams ? { params: nextParams } : {}),
+  });
+  return setStyleTraitOnSettings(settings, { surfaceStyle: nextSurf });
+}
+
+/** Tweak color, material, eye style, or 0.6.0 surface styling without discarding an imported custom pet. */
+export function setStyleTraitOnSettings(
+  settings: DeskSettings,
+  patch: {
+    bodyColor?: string;
+    material?: BodyMaterial;
+    eyeStyle?: EyeStyle;
+    surfaceStyle?: SkinSurfaceStyle | null;
+    preserveGradientOnBodyColor?: boolean;
+  },
+): DeskSettings {
+  const computeNextSurface = (
+    current: SkinSurfaceStyle | null | undefined,
+  ): SkinSurfaceStyle | null | undefined => {
+    if ("surfaceStyle" in patch) {
+      return cleanSurfaceStyle(patch.surfaceStyle);
+    }
+    if (patch.bodyColor && !patch.preserveGradientOnBodyColor && current?.gradient) {
+      return cleanSurfaceStyle({
+        ...(current.params ? { params: current.params } : {}),
+      });
+    }
+    return undefined;
+  };
+
+  if (settings.customBundle) {
+    const nextBundle = structuredClone(settings.customBundle);
+    const skin = nextBundle.config.skin;
+    if (patch.bodyColor) {
+      skin.colors = {
+        ...(skin.colors ?? {}),
+        body: patch.bodyColor,
+        paper: paperColorForBody(patch.bodyColor),
+      };
+    }
+    if (patch.material || patch.eyeStyle) {
+      skin.variants = {
+        ...(skin.variants ?? {}),
+        ...(patch.material ? { material: patch.material } : {}),
+        ...(patch.eyeStyle ? { eyes: patch.eyeStyle } : {}),
+      };
+    }
+    const nextSurf = computeNextSurface(skin.surface);
+    if (nextSurf !== undefined) {
+      if (nextSurf) skin.surface = nextSurf;
+      else delete skin.surface;
+    }
+    return {
+      ...settings,
+      ...(patch.bodyColor ? { bodyColor: patch.bodyColor } : {}),
+      ...(patch.material ? { material: patch.material } : {}),
+      ...(patch.eyeStyle ? { eyeStyle: patch.eyeStyle } : {}),
+      ...(nextSurf !== undefined ? { surfaceStyle: nextSurf } : {}),
+      customBundle: nextBundle,
+    };
+  }
+  if (settings.customConfig) {
+    const nextConfig = structuredClone(settings.customConfig);
+    const skin = nextConfig.skin;
+    if (patch.bodyColor) {
+      skin.colors = {
+        ...(skin.colors ?? {}),
+        body: patch.bodyColor,
+        paper: paperColorForBody(patch.bodyColor),
+      };
+    }
+    if (patch.material || patch.eyeStyle) {
+      skin.variants = {
+        ...(skin.variants ?? {}),
+        ...(patch.material ? { material: patch.material } : {}),
+        ...(patch.eyeStyle ? { eyes: patch.eyeStyle } : {}),
+      };
+    }
+    const nextSurf = computeNextSurface(skin.surface);
+    if (nextSurf !== undefined) {
+      if (nextSurf) skin.surface = nextSurf;
+      else delete skin.surface;
+    }
+    return {
+      ...settings,
+      ...(patch.bodyColor ? { bodyColor: patch.bodyColor } : {}),
+      ...(patch.material ? { material: patch.material } : {}),
+      ...(patch.eyeStyle ? { eyeStyle: patch.eyeStyle } : {}),
+      ...(nextSurf !== undefined ? { surfaceStyle: nextSurf } : {}),
+      customConfig: nextConfig,
+    };
+  }
+
+  const nextSurf = computeNextSurface(settings.surfaceStyle);
+  const { preserveGradientOnBodyColor: _ignore, ...restPatch } = patch;
+  return {
+    ...settings,
+    presetId: "custom",
+    ...restPatch,
+    ...(nextSurf !== undefined ? { surfaceStyle: nextSurf } : {}),
+  };
 }
 
 export function getImportedSkinName(settings: DeskSettings): string | null {
@@ -771,11 +1455,18 @@ export function buildPetConfig(settings: DeskSettings): PetConfig {
     ...(settings.markings?.length
       ? { markings: structuredClone(settings.markings) }
       : {}),
+    ...(() => {
+      const cleanSurf = settings.surfaceStyle
+        ? sanitizeSkinSurfaceStyle(settings.surfaceStyle, bodyColor).surface
+        : undefined;
+      return cleanSurf ? { surface: cleanSurf } : {};
+    })(),
     rigConfig,
   };
 
   const uniqueAttachments = resolveExclusiveAttachments(settings.attachments);
   const paramMap = settings.attachmentParams ?? {};
+  const colorMap = settings.attachmentColors ?? {};
 
   return {
     version: 1,
@@ -787,6 +1478,7 @@ export function buildPetConfig(settings: DeskSettings): PetConfig {
       type: id,
       version: 1 as const,
       ...(paramMap[id] ? { parameters: structuredClone(paramMap[id]) } : {}),
+      ...(colorMap[id] ? { color: colorMap[id] } : {}),
     })),
   };
 }
@@ -855,9 +1547,15 @@ export function upsertSavedPreset(
     eyeStyle: settings.eyeStyle,
     bodyColor: settings.bodyColor,
     material: settings.material,
+    surfaceStyle: settings.surfaceStyle
+      ? structuredClone(settings.surfaceStyle)
+      : null,
     attachments: [...settings.attachments],
     attachmentParams: settings.attachmentParams
       ? structuredClone(settings.attachmentParams)
+      : {},
+    attachmentColors: settings.attachmentColors
+      ? structuredClone(settings.attachmentColors)
       : {},
     design: settings.design ? structuredClone(settings.design) : null,
     markings: settings.markings?.length
@@ -894,7 +1592,7 @@ export function applySavedPreset(
   settings: DeskSettings,
   preset: SavedAppearancePreset,
 ): DeskSettings {
-  return {
+  const base: DeskSettings = {
     ...settings,
     presetId: preset.id,
     skinId: normalizeBaseSkinId(preset.skinId),
@@ -909,9 +1607,15 @@ export function applySavedPreset(
     eyeStyle: preset.eyeStyle ?? defaultEyeStyleForSkin(preset.skinId),
     bodyColor: preset.bodyColor,
     material: preset.material,
+    surfaceStyle: preset.surfaceStyle
+      ? structuredClone(preset.surfaceStyle)
+      : null,
     attachments: resolveExclusiveAttachments(preset.attachments),
     attachmentParams: preset.attachmentParams
       ? structuredClone(preset.attachmentParams)
+      : {},
+    attachmentColors: preset.attachmentColors
+      ? structuredClone(preset.attachmentColors)
       : {},
     customConfig: preset.customConfig
       ? structuredClone(preset.customConfig)
@@ -920,6 +1624,21 @@ export function applySavedPreset(
       ? structuredClone(preset.customBundle)
       : null,
   };
+  if (base.customBundle) {
+    const norm = normalizeImportedBundleForSettings(base.customBundle, base);
+    return {
+      ...base,
+      propId: norm.propId,
+      attachments: norm.attachments,
+      attachmentColors: norm.attachmentColors,
+      bodyColor: norm.bodyColor,
+      material: norm.material,
+      eyeStyle: norm.eyeStyle,
+      surfaceStyle: norm.surfaceStyle,
+      customBundle: norm.bundle,
+    };
+  }
+  return base;
 }
 
 export function deleteSavedPreset(
@@ -947,9 +1666,13 @@ function sanitizeSavedPresets(raw: unknown): SavedAppearancePreset[] {
       name: p.name,
       skinId,
       shape: typeof p.shape === "number" ? p.shape : null,
-      eyeStyle: p.eyeStyle === "socket" ? "socket" : "solid",
+      eyeStyle:
+        p.eyeStyle === "socket" || p.eyeStyle === "none" ? p.eyeStyle : "solid",
       bodyColor: typeof p.bodyColor === "string" ? p.bodyColor : "#d97a43",
       material: (p.material as BodyMaterial | undefined) ?? "fluffy",
+      surfaceStyle: p.surfaceStyle
+        ? (sanitizeSkinSurfaceStyle(p.surfaceStyle).surface ?? null)
+        : null,
       attachments: Array.isArray(p.attachments)
         ? resolveExclusiveAttachments(
             p.attachments.filter((v): v is string => typeof v === "string"),
@@ -958,6 +1681,10 @@ function sanitizeSavedPresets(raw: unknown): SavedAppearancePreset[] {
       attachmentParams:
         p.attachmentParams && typeof p.attachmentParams === "object"
           ? (p.attachmentParams as AttachmentParamMap)
+          : {},
+      attachmentColors:
+        p.attachmentColors && typeof p.attachmentColors === "object"
+          ? (p.attachmentColors as AttachmentColorMap)
           : {},
       design: p.design ?? null,
       markings: Array.isArray(p.markings)
@@ -1005,11 +1732,15 @@ export function sanitizeSettingsObject(
     ? normalizeBaseSkinId(parsed.skinId)
     : matchedPreset?.skinId ?? DEFAULT_SETTINGS.skinId;
   const eyeStyle: EyeStyle =
-    parsed.eyeStyle === "socket" || parsed.eyeStyle === "solid"
+    parsed.eyeStyle === "socket" ||
+    parsed.eyeStyle === "solid" ||
+    parsed.eyeStyle === "none"
       ? parsed.eyeStyle
       : matchedPreset?.eyeStyle ?? defaultEyeStyleForSkin(skinId);
   const propId: DeskPropId =
-    typeof parsed.propId === "string" && VALID_PROP_IDS.has(parsed.propId)
+    typeof parsed.propId === "string" &&
+    (VALID_PROP_IDS.has(parsed.propId) ||
+      Boolean(findSyncedVaultAttachment(parsed.propId)?.kind === "prop"))
       ? (parsed.propId as DeskPropId)
       : DEFAULT_SETTINGS.propId;
   const deskTheme: DeskPropThemeId =
@@ -1022,7 +1753,7 @@ export function sanitizeSettingsObject(
       ? Math.max(0.75, Math.min(1.25, parsed.propSize))
       : DEFAULT_SETTINGS.propSize;
 
-  return {
+  const result: DeskSettings = {
     ...structuredClone(DEFAULT_SETTINGS),
     ...parsed,
     skinId,
@@ -1040,6 +1771,11 @@ export function sanitizeSettingsObject(
           ? structuredClone(matchedPreset.rigConfig)
           : undefined,
     eyeStyle,
+    surfaceStyle: parsed.surfaceStyle
+      ? (sanitizeSkinSurfaceStyle(parsed.surfaceStyle).surface ?? null)
+      : matchedPreset?.surfaceStyle
+        ? structuredClone(matchedPreset.surfaceStyle)
+        : null,
     propId,
     deskTheme,
     propSize,
@@ -1066,10 +1802,29 @@ export function sanitizeSettingsObject(
       parsed.attachmentParams && typeof parsed.attachmentParams === "object"
         ? parsed.attachmentParams
         : {},
+    attachmentColors:
+      parsed.attachmentColors && typeof parsed.attachmentColors === "object"
+        ? (parsed.attachmentColors as AttachmentColorMap)
+        : {},
     customConfig: parsed.customConfig ?? null,
     customBundle: parsed.customBundle ?? null,
     savedPresets: sanitizeSavedPresets(parsed.savedPresets),
   };
+  if (result.customBundle) {
+    const norm = normalizeImportedBundleForSettings(result.customBundle, result);
+    return {
+      ...result,
+      propId: norm.propId,
+      attachments: norm.attachments,
+      attachmentColors: norm.attachmentColors,
+      bodyColor: norm.bodyColor,
+      material: norm.material,
+      eyeStyle: norm.eyeStyle,
+      surfaceStyle: norm.surfaceStyle,
+      customBundle: norm.bundle,
+    };
+  }
+  return result;
 }
 
 export function loadSettings(): DeskSettings {

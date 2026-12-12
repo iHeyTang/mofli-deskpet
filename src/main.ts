@@ -3,10 +3,14 @@ import {
   createDesktopBridge,
   type DesktopBridge,
   type PendingUpdate,
+  type StudioEquipRequest,
+  type StudioImportRequest,
+  type VaultSyncRequest,
 } from "./bridge/desktop.js";
 import {
   loadIgnoredUpdateVersion,
   OFFICIAL_DOWNLOAD_PAGE_URL,
+  OFFICIAL_WEBSITE_HOST,
   saveIgnoredUpdateVersion,
 } from "./bridge/updater.js";
 import {
@@ -22,9 +26,17 @@ import {
   loadBuddies,
   loadSettings,
   mergeSharedGlobalSettings,
+  normalizeImportedBundleForSettings,
   saveBuddies,
   saveSettings,
+  setDeskPropOnSettings,
+  toggleAccessoryOnSettings,
+  upsertSavedPreset,
 } from "./pet/presets.js";
+import {
+  parseIncomingVaultAttachment,
+  upsertSyncedVaultAttachment,
+} from "./pet/vault.js";
 import type {
   AppMetaInfo,
   BuddyProfile,
@@ -41,6 +53,9 @@ import {
   type WorkshopTab,
 } from "./ui/controls.js";
 import { PetHoverPill } from "./ui/pet-pill.js";
+import { PluginOverlayDock } from "./ui/plugin-overlay.js";
+import { BUILTIN_PLUGINS } from "./plugins/builtin/index.js";
+import { PluginManager } from "./plugins/host.js";
 
 const AUTO_CHECK_INITIAL_DELAY_MS = 4500;
 const AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
@@ -122,7 +137,7 @@ function createUpdaterController(
   onUpdateNotice?: (update: PendingUpdate | null) => void,
 ) {
   let appMeta: AppMetaInfo = {
-    version: "0.2.0",
+    version: "0.3.0",
     updaterConfigured: false,
     platform: bridge.isTauri ? undefined : "web",
   };
@@ -145,9 +160,16 @@ function createUpdaterController(
   const openDownloadPage = async (url: string) => {
     try {
       await bridge.openExternalUrl(url);
-      workshop.showToast("已在浏览器打开下载页面");
+      const label = url.includes("/community")
+        ? "官网社区"
+        : url.includes("/studio")
+          ? "AI 捏宠工坊"
+          : url.includes("/vault")
+            ? "云端仓库"
+            : "官网页面";
+      workshop.showToast(`已在浏览器打开${label}`);
     } catch {
-      workshop.showToast("无法打开浏览器，请手动访问 mofli.superun.yun");
+      workshop.showToast(`无法打开浏览器，请手动访问 ${OFFICIAL_WEBSITE_HOST}`);
     }
   };
 
@@ -160,13 +182,18 @@ function createUpdaterController(
       releaseUrl: found.releaseUrl,
       downloadUrl: found.downloadUrl,
       websiteUrl: found.websiteUrl,
+      installerUrl: found.installerUrl,
       assetName: found.assetName,
+      assetSizeBytes: found.assetSizeBytes,
+      mirrored: found.mirrored,
       fallbackReason: found.fallbackReason,
     });
     const trayText =
       found.mode === "auto"
         ? `发现新版本 v${found.version} · 点击更新...`
-        : `发现新版本 v${found.version}（手动下载）...`;
+        : found.mode === "installer"
+          ? `发现新版本 v${found.version} · 点击下载安装包...`
+          : `发现新版本 v${found.version}（官网下载）...`;
     void bridge.setTrayUpdateLabel(trayText).catch(() => {});
     onUpdateNotice?.(found);
   };
@@ -193,7 +220,9 @@ function createUpdaterController(
           workshop.showToast(
             found.mode === "auto"
               ? `发现新版本 v${found.version}，可一键自动更新`
-              : `发现新版本 v${found.version}，请前往下载页手动更新`,
+              : found.mode === "installer"
+                ? `发现新版本 v${found.version}，可直接下载并打开安装包`
+                : `发现新版本 v${found.version}，请前往官网下载更新`,
           );
         }
       } else {
@@ -220,7 +249,10 @@ function createUpdaterController(
 
   const runInstallUpdate = async () => {
     if (!pendingUpdate) return;
-    if (pendingUpdate.mode !== "auto" || !pendingUpdate.install) {
+    if (
+      (pendingUpdate.mode !== "auto" && pendingUpdate.mode !== "installer") ||
+      !pendingUpdate.install
+    ) {
       await openDownloadPage(pendingUpdate.downloadUrl || pendingUpdate.websiteUrl);
       return;
     }
@@ -235,25 +267,46 @@ function createUpdaterController(
       kind: "downloading",
       version: target.version,
       progress: 0,
+      stage: "downloading",
     });
     try {
-      await installFn((progress) => {
+      const result = await installFn((progress, stage) => {
         workshop.setUpdateState({
           kind: "downloading",
           version: target.version,
           progress,
+          stage: stage ?? "downloading",
         });
       });
+      if (target.mode === "installer" && result) {
+        workshop.setUpdateState({
+          kind: "downloaded",
+          version: target.version,
+          fileName: result.fileName,
+          filePath: result.filePath,
+          verifiedSha256: result.verifiedSha256,
+          reusedExisting: result.reusedExisting,
+          downloadUrl: target.downloadUrl,
+        });
+        workshop.showToast(
+          result.reusedExisting
+            ? "已复用本地已校验安装包并打开，按提示完成安装"
+            : "安装包已下载校验并打开，按系统提示完成更新",
+        );
+      }
     } catch (err) {
-      const reason = err instanceof Error ? err.message : "自动安装失败";
+      const reason = err instanceof Error ? err.message : "下载安装包失败";
       pendingUpdate = {
         ...target,
         mode: "manual",
         install: undefined,
-        fallbackReason: `自动更新暂不可用（${reason}），已为您降级为官网手动下载`,
+        fallbackReason:
+          target.mode === "auto"
+            ? `自动更新暂不可用（${reason}），已切换为官网手动下载`
+            : `应用内下载未完成（${reason}），已为您打开官网下载页`,
       };
       setAvailableState(pendingUpdate);
-      workshop.showToast("自动更新不可用，已为您打开官网下载页面");
+      workshop.showToast("已为您打开官网下载页面");
       await openDownloadPage(pendingUpdate.downloadUrl || pendingUpdate.websiteUrl);
     }
   };
@@ -396,17 +449,6 @@ async function bootstrapSettingsWindow(
     onChange(next) {
       applyAndSync(next);
     },
-    onImportJson(text) {
-      const imported = previewController.importCreatureJson(text);
-      const current = getActiveSettings();
-      applyAndSync({
-        ...current,
-        presetId: "custom",
-        customConfig: null,
-        customBundle: imported.bundle,
-      });
-      return { customAttachmentCount: imported.customAttachmentCount };
-    },
     onClearCustom() {
       previewController.clearCustomConfig();
       const current = getActiveSettings();
@@ -509,11 +551,22 @@ async function bootstrapSettingsWindow(
       );
       workshop.showToast("小伙伴已排排坐好啦");
     },
+    onPluginCommand(command) {
+      void bridge.sendPluginCommand(command);
+    },
     onResetPosition() {
       void bridge.resetPosition();
     },
     onClose() {
       void bridge.closeSettingsWindow();
+    },
+    onMinimize() {
+      void bridge.minimizeSettingsWindow();
+    },
+    onToggleMaximize() {
+      void bridge.toggleMaximizeSettingsWindow().then((maximized) => {
+        workshop.setMaximized(maximized);
+      });
     },
     onStartDrag() {
       void bridge.startDragging();
@@ -536,6 +589,7 @@ async function bootstrapSettingsWindow(
   if (
     initialTab === "appearance" ||
     initialTab === "desk" ||
+    initialTab === "plugins" ||
     initialTab === "prefs"
   ) {
     workshop.setTab(initialTab);
@@ -556,6 +610,14 @@ async function bootstrapSettingsWindow(
     workshop.updateTelemetry(t.kpm, t.sessionKeyCount, t.mode);
   });
 
+  bridge.onPluginSnapshot((snapshot) => {
+    workshop.setPluginSnapshot(snapshot);
+  });
+  bridge.onSettingsMaximized((maximized) => {
+    workshop.setMaximized(maximized);
+  });
+  void bridge.sendPluginCommand({ type: "request-snapshot" });
+
   bridge.onSettingsSync((incoming) => {
     mainSettings = incoming;
     if (activePetId === "main") {
@@ -575,6 +637,11 @@ async function bootstrapSettingsWindow(
       activePetId = "main";
     }
     refreshWorkshopUi();
+  });
+
+  bridge.onCrowdEvent<{ ts: number }>("vault-updated", () => {
+    previewController.syncVaultRegistry();
+    workshop.refreshVaultCatalog();
   });
 
   bridge.onCrowdEvent<BuddySettingsSyncPayload>(
@@ -620,10 +687,12 @@ async function bootstrapSettingsWindow(
     if (
       payload.tab === "appearance" ||
       payload.tab === "desk" ||
+      payload.tab === "plugins" ||
       payload.tab === "prefs"
     ) {
       workshop.setTab(payload.tab);
     }
+    void bridge.sendPluginCommand({ type: "request-snapshot" });
     workshop.playEnterAnimation();
     if (payload.checkUpdate) {
       void updater.runUpdateCheck(false);
@@ -805,7 +874,12 @@ async function bootstrapBuddyPetWindow(
     true,
   );
 
-  bridge.onInput((ev) => controller.feedInput(ev));
+  bridge.onInput((ev) => {
+    controller.feedInput(ev);
+    if (ev.kind === "mouse_move") {
+      pill.checkGlobalCursor(ev.cursorX, ev.cursorY);
+    }
+  });
   bridge.onPrivacyShield((ev) => controller.setPrivacyShield(ev.active));
 
   bridge.onPetCommand((cmd) => {
@@ -870,7 +944,11 @@ async function bootstrapMainPetWindow(
   let buddies: BuddyProfile[] = loadBuddies();
 
   const shell = document.createElement("div");
-  shell.className = "deskpet-shell";
+  shell.className = "deskpet-shell main-pet-shell";
+  shell.style.setProperty("--pet-scale", String(settings.scale));
+
+  const petAnchor = document.createElement("div");
+  petAnchor.className = "main-pet-anchor";
 
   const stage = document.createElement("div");
   stage.className = "pet-stage";
@@ -879,10 +957,13 @@ async function bootstrapMainPetWindow(
   petHost.className = "mofli-pet-host";
 
   stage.append(petHost);
-  shell.append(stage);
+  petAnchor.append(stage);
+  shell.append(petAnchor);
   appRoot.append(shell);
 
   let pill!: PetHoverPill;
+  let pluginManager!: PluginManager;
+  let overlayDock!: PluginOverlayDock;
 
   const initialWorkArea: DesktopWorkArea = await bridge
     .getDesktopWorkArea()
@@ -995,6 +1076,7 @@ async function bootstrapMainPetWindow(
       onSnapshot(snapshot, mode) {
         pill?.setMode(mode);
         bridge.publishTelemetry(snapshot.kpm, snapshot.sessionKeyCount, mode);
+        pluginManager?.notifyPetSnapshot(controller.getPluginSnapshot());
       },
       onDragStart() {
         dragActive = true;
@@ -1039,7 +1121,11 @@ async function bootstrapMainPetWindow(
           wallContact: null,
         });
       },
+      onDoubleClick() {
+        overlayDock?.toggleQuickTray();
+      },
       onContextMenu() {
+        overlayDock?.closeQuickTray(true);
         void bridge.openSettingsWindow(undefined, false, "main");
       },
     },
@@ -1117,6 +1203,11 @@ async function bootstrapMainPetWindow(
     }
   };
 
+  const syncMainBodyAnchorOffset = () => {
+    const offsetPx = controller.getBodyCenterOffsetPx();
+    shell.style.setProperty("--pet-body-offset-x", `${offsetPx}px`);
+  };
+
   const applySettingsLocal = (
     next: DeskSettings,
     broadcastToSettings: boolean,
@@ -1126,11 +1217,14 @@ async function bootstrapMainPetWindow(
     settings = next;
     saveSettings(settings);
     controller.applySettings(settings);
+    syncMainBodyAnchorOffset();
     pill?.setClickThrough(settings.clickThrough);
 
     if (scaleChanged) {
+      shell.style.setProperty("--pet-scale", String(settings.scale));
       void bridge.setWindowScale(settings.scale).then(() => {
         crowd.updateAllSizes(Math.round(BASE_PET_WINDOW_PX * settings.scale));
+        overlayDock?.refreshInsets();
       });
     }
     if (lockChanged) {
@@ -1141,8 +1235,9 @@ async function bootstrapMainPetWindow(
     }
   };
 
-  pill = new PetHoverPill(shell, true, {
+  pill = new PetHoverPill(petAnchor, true, {
     onOpenSettings() {
+      overlayDock?.closeQuickTray(true);
       void bridge.openSettingsWindow(undefined, false, "main");
     },
     onSleepToggle() {
@@ -1167,6 +1262,62 @@ async function bootstrapMainPetWindow(
     },
   });
   pill.setClickThrough(settings.clickThrough);
+  syncMainBodyAnchorOffset();
+
+  overlayDock = new PluginOverlayDock(
+    shell,
+    () => Math.round(BASE_PET_WINDOW_PX * settings.scale),
+    {
+      onAction(pluginId, slotId, actionId, itemId) {
+        pluginManager?.handleOverlayInteraction(
+          pluginId,
+          slotId,
+          actionId,
+          itemId,
+        );
+      },
+      onQuickAction(pluginId, actionId, payload) {
+        void pluginManager?.invokePluginAction(pluginId, actionId, payload);
+      },
+      onQuickTrayOpen() {
+        controller.pluginImpulse("__quick_burst__", {
+          y: -0.58,
+          squash: -0.24,
+        });
+      },
+      onOpenPluginsCenter() {
+        void bridge.openSettingsWindow("plugins", false, "main");
+      },
+      onInsetsChange({ extraLeft, extraRight, extraTop }) {
+        void bridge
+          .setMainOverlayInsets(extraLeft, extraRight, extraTop)
+          .catch(() => {});
+      },
+    },
+  );
+  // Keep overlay dock positioned directly above the pet anchor
+  shell.insertBefore(overlayDock.root, petAnchor);
+
+  if (settings.scale !== 1) {
+    await bridge.setWindowScale(settings.scale).catch(() => {});
+  }
+
+  pluginManager = new PluginManager(controller, bridge, {
+    onOverlayChange(cards) {
+      overlayDock.setCards(cards);
+    },
+    onQuickActionsChange(actions) {
+      overlayDock.setQuickActions(actions);
+      pill.setQuickActionCount(actions.length);
+    },
+    onToast(message) {
+      pill.showToast(message);
+    },
+  });
+  bridge.onPluginCommand((cmd) => {
+    void pluginManager.handleIpcCommand(cmd);
+  });
+  void pluginManager.init(BUILTIN_PLUGINS);
 
   // Restore saved buddy windows sequentially on startup so each gets a crisp non-overlapping spot!
   if (buddies.length > 0) {
@@ -1194,12 +1345,16 @@ async function bootstrapMainPetWindow(
       const trayText =
         found.mode === "auto"
           ? `发现新版本 v${found.version} · 点击更新...`
-          : `发现新版本 v${found.version}（手动下载）...`;
+          : found.mode === "installer"
+            ? `发现新版本 v${found.version} · 点击下载安装包...`
+            : `发现新版本 v${found.version}（官网下载）...`;
       void bridge.setTrayUpdateLabel(trayText).catch(() => {});
       pill.showToast(
         found.mode === "auto"
           ? `发现新版本 v${found.version}，点击可更新`
-          : `发现新版本 v${found.version}，点击前往下载`,
+          : found.mode === "installer"
+            ? `发现新版本 v${found.version}，点击可直接下载安装包`
+            : `发现新版本 v${found.version}，点击前往官网下载`,
       );
     } catch {
       // Background checks fail silently
@@ -1215,11 +1370,12 @@ async function bootstrapMainPetWindow(
     AUTO_CHECK_INTERVAL_MS,
   );
 
-  if (settings.scale !== 1) {
-    void bridge.setWindowScale(settings.scale);
-  }
-
-  bridge.onInput((ev) => controller.feedInput(ev));
+  bridge.onInput((ev) => {
+    controller.feedInput(ev);
+    if (ev.kind === "mouse_move") {
+      pill.checkGlobalCursor(ev.cursorX, ev.cursorY);
+    }
+  });
   bridge.onPrivacyShield((ev) => controller.setPrivacyShield(ev.active));
 
   bridge.onSettingsSync((incoming) => {
@@ -1228,6 +1384,302 @@ async function bootstrapMainPetWindow(
 
   bridge.onCrowdEvent<CrowdDragSignal>("crowd-drag", (signal) => {
     crowd.handleDrag(signal);
+  });
+
+  // One-click import from the official Mofli AI Pet Studio (127.0.0.1 loopback or mofli-deskpet:// deep link)
+  const handleStudioImport = async (req: StudioImportRequest) => {
+    try {
+      const imported = controller.importCreatureJson(JSON.stringify(req.bundle));
+      const skin = imported.bundle.config.skin;
+      const petName = req.name?.trim() || skin?.name?.trim() || "AI 专属桌宠";
+      const normalized = normalizeImportedBundleForSettings(
+        imported.bundle,
+        settings,
+      );
+
+      const candidateSettings: DeskSettings = {
+        ...settings,
+        presetId: "custom",
+        propId: normalized.propId,
+        attachments: normalized.attachments,
+        attachmentColors: normalized.attachmentColors,
+        bodyColor: normalized.bodyColor,
+        material: normalized.material,
+        eyeStyle: normalized.eyeStyle,
+        surfaceStyle: normalized.surfaceStyle,
+        customConfig: null,
+        customBundle: normalized.bundle,
+      };
+      const { next: withPreset, saved } = upsertSavedPreset(
+        candidateSettings,
+        petName,
+      );
+
+      let appliedMode = req.mode || "replace-main";
+
+      if (appliedMode === "add-buddy" && buddies.length + 1 < MAX_CROWD_PETS) {
+        const slot = allocateNextBuddySlot(buddies);
+        if (slot) {
+          const buddySettings: DeskSettings = {
+            ...structuredClone(candidateSettings),
+            savedPresets: [],
+          };
+          const buddy: BuddyProfile = {
+            id: slot,
+            name: petName,
+            settings: buddySettings,
+          };
+          buddies = [...buddies, buddy];
+          saveBuddies(buddies);
+          applySettingsLocal(
+            { ...settings, savedPresets: withPreset.savedPresets },
+            true,
+          );
+          await spawnAndRegisterBuddy(buddy);
+          void bridge.emitCrowdEvent("crowd-roster-sync", {
+            source: "main",
+            buddies,
+          } satisfies BuddyRosterSyncPayload);
+          pill.showToast(`新伙伴「${petName}」已从 AI 工坊降临桌面！`);
+        } else {
+          appliedMode = "replace-main";
+          applySettingsLocal(withPreset, true);
+          controller.petNow("crown");
+          pill.showToast(`已从 AI 工坊一键导入「${petName}」！`);
+        }
+      } else if (appliedMode === "save-preset") {
+        applySettingsLocal(
+          { ...settings, savedPresets: withPreset.savedPresets },
+          true,
+        );
+        pill.showToast(`已收藏「${petName}」到预设库！`);
+      } else {
+        appliedMode = "replace-main";
+        applySettingsLocal(withPreset, true);
+        controller.petNow("crown");
+        pill.showToast(`已从 AI 工坊一键导入「${petName}」！`);
+      }
+
+      await bridge.respondStudioImport(req.requestId, {
+        ok: true,
+        petName,
+        mode: appliedMode,
+        customAttachmentCount: imported.customAttachmentCount,
+        savedPresetId: saved.id,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "无效的桌宠配置";
+      pill.showToast(`导入失败：${msg}`);
+      await bridge.respondStudioImport(req.requestId, {
+        ok: false,
+        error: msg,
+      });
+    }
+  };
+
+  bridge.onStudioImport((req) => {
+    void handleStudioImport(req);
+  });
+  void bridge.takePendingStudioImports().then((pending) => {
+    for (const item of pending) {
+      void handleStudioImport(item);
+    }
+  });
+
+  // Online 1-click live dress-up from browser (Studio, Community, or Cloud Vault)
+  const handleStudioEquip = async (req: StudioEquipRequest) => {
+    try {
+      const title = req.title?.trim() || "云端资源";
+
+      if (req.kind === "pet") {
+        // Reuse full pet import pipeline
+        await handleStudioImport({
+          requestId: "",
+          bundle: req.payload,
+          mode: req.mode ?? "replace-main",
+          name: title,
+        });
+        await bridge.respondStudioEquip(req.requestId, {
+          ok: true,
+          kind: "pet",
+          appliedName: title,
+          message: `已一键换装为「${title}」！`,
+        });
+        return;
+      }
+
+      if (req.kind === "plugin") {
+        await pluginManager.installPackageBundle(JSON.stringify(req.payload), {
+          rethrow: true,
+        });
+        pill.showToast(`已在线安装并启用插件「${title}」！`);
+        await bridge.respondStudioEquip(req.requestId, {
+          ok: true,
+          kind: "plugin",
+          appliedName: title,
+          message: `插件「${title}」已安装并立即生效！`,
+        });
+        return;
+      }
+
+      if (req.kind === "accessory" || req.kind === "prop") {
+        const parsed = parseIncomingVaultAttachment({
+          vaultItemId: `live-${Date.now().toString(36)}`,
+          kind: req.kind,
+          title,
+          payload: (req.payload ?? {}) as Record<string, unknown>,
+        });
+        if (!parsed) {
+          throw new Error(
+            req.kind === "prop"
+              ? "无效的桌面道具数据格式"
+              : "无效的饰品数据格式",
+          );
+        }
+
+        // Persist into local Vault so the item survives restarts and appears in Workshop
+        upsertSyncedVaultAttachment(parsed);
+        controller.syncVaultRegistry();
+        void bridge.emitCrowdEvent("vault-updated", { ts: Date.now() }, "settings");
+
+        if (req.kind === "accessory") {
+          applySettingsLocal(
+            toggleAccessoryOnSettings(settings, parsed.id, true),
+            true,
+          );
+          controller.petNow("crown");
+          pill.showToast(`已一键戴上「${parsed.title}」！`);
+          await bridge.respondStudioEquip(req.requestId, {
+            ok: true,
+            kind: "accessory",
+            appliedName: parsed.title,
+            message: `已为桌宠戴上「${parsed.title}」并同步到本地饰品库！`,
+          });
+          return;
+        }
+
+        // req.kind === "prop"
+        applySettingsLocal(setDeskPropOnSettings(settings, parsed.id), true);
+        controller.petNow("crown");
+        pill.showToast(`已把「${parsed.title}」摆上桌面！`);
+        await bridge.respondStudioEquip(req.requestId, {
+          ok: true,
+          kind: "prop",
+          appliedName: parsed.title,
+          message: `已把「${parsed.title}」摆上桌并同步到本地道具库！`,
+        });
+        return;
+      }
+
+      throw new Error(`不支持的资源类型: ${String(req.kind)}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "线上换装失败";
+      pill.showToast(`换装失败：${msg}`);
+      await bridge.respondStudioEquip(req.requestId, {
+        ok: false,
+        kind: req.kind,
+        error: msg,
+      });
+    }
+  };
+
+  // One-click Cloud Vault -> Local Deskpet batch sync for offline dressing
+  const handleVaultSync = async (req: VaultSyncRequest) => {
+    let syncedPets = 0;
+    let syncedAccessories = 0;
+    let syncedProps = 0;
+    let syncedPlugins = 0;
+    const errors: string[] = [];
+
+    let nextSettings = structuredClone(settings);
+
+    for (const item of req.items ?? []) {
+      try {
+        if (item.kind === "pet") {
+          const imported = controller.importCreatureJson(
+            JSON.stringify(item.payload),
+          );
+          const skin = imported.bundle.config.skin;
+          const petName = item.title?.trim() || skin?.name?.trim() || "云端桌宠";
+          const normalized = normalizeImportedBundleForSettings(
+            imported.bundle,
+            nextSettings,
+          );
+          const candidate: DeskSettings = {
+            ...nextSettings,
+            presetId: "custom",
+            propId: normalized.propId,
+            attachments: normalized.attachments,
+            attachmentColors: normalized.attachmentColors,
+            bodyColor: normalized.bodyColor,
+            material: normalized.material,
+            eyeStyle: normalized.eyeStyle,
+            surfaceStyle: normalized.surfaceStyle,
+            customConfig: null,
+            customBundle: normalized.bundle,
+          };
+          const { next: withPreset } = upsertSavedPreset(candidate, petName);
+          nextSettings = {
+            ...nextSettings,
+            savedPresets: withPreset.savedPresets,
+          };
+          syncedPets++;
+        } else if (item.kind === "accessory" || item.kind === "prop") {
+          const parsed = parseIncomingVaultAttachment({
+            vaultItemId: item.id,
+            kind: item.kind,
+            title: item.title,
+            payload: item.payload,
+          });
+          if (!parsed) {
+            errors.push(`${item.title}: 格式无效`);
+            continue;
+          }
+          upsertSyncedVaultAttachment(parsed);
+          if (item.kind === "accessory") syncedAccessories++;
+          else syncedProps++;
+        } else if (item.kind === "plugin") {
+          await pluginManager.installPackageBundle(JSON.stringify(item.payload), {
+            rethrow: true,
+          });
+          syncedPlugins++;
+        }
+      } catch (err) {
+        errors.push(
+          `${item.title}: ${err instanceof Error ? err.message : "同步失败"}`,
+        );
+      }
+    }
+
+    controller.syncVaultRegistry();
+    if (syncedPets > 0) {
+      applySettingsLocal(nextSettings, true);
+    }
+    void bridge.emitCrowdEvent("vault-updated", { ts: Date.now() }, "settings");
+
+    const totalSynced =
+      syncedPets + syncedAccessories + syncedProps + syncedPlugins;
+    if (totalSynced > 0) {
+      controller.petNow("crown");
+      pill.showToast(`云端仓库已同步到本地（共 ${totalSynced} 项，工坊可随时换装）！`);
+    }
+
+    await bridge.respondVaultSync(req.requestId, {
+      ok: true,
+      syncedPets,
+      syncedAccessories,
+      syncedProps,
+      syncedPlugins,
+      totalSynced,
+      errors: errors.length > 0 ? errors : undefined,
+    });
+  };
+
+  bridge.onStudioEquip((req) => {
+    void handleStudioEquip(req);
+  });
+  bridge.onVaultSync((req) => {
+    void handleVaultSync(req);
   });
 
   bridge.onCrowdEvent<BuddyRosterSyncPayload>("crowd-roster-sync", (payload) => {
@@ -1402,6 +1854,8 @@ async function bootstrapBrowserPlayground(
   let browserModal!: DeskWorkshopUI;
   let modalPreviewController!: DeskPetController;
   let browserUpdater!: ReturnType<typeof createUpdaterController>;
+  let browserPluginManager: PluginManager | null = null;
+  let browserOverlayDock: PluginOverlayDock | null = null;
 
   const getPetSize = () => Math.round(BASE_PET_WINDOW_PX * mainSettings.scale);
 
@@ -1459,11 +1913,17 @@ async function bootstrapBrowserPlayground(
   dockWorkshopBtn.className = "browser-dock-btn";
   dockWorkshopBtn.dataset.dockWorkshop = "true";
   dockWorkshopBtn.textContent = "桌宠工坊";
+  const dockPluginsBtn = document.createElement("button");
+  dockPluginsBtn.type = "button";
+  dockPluginsBtn.className = "browser-dock-btn";
+  dockPluginsBtn.dataset.dockPlugins = "true";
+  dockPluginsBtn.textContent = "插件中心";
   crowdDock.append(
     dockCount,
     dockAddBtn,
     dockGreetBtn,
     dockArrangeBtn,
+    dockPluginsBtn,
     dockWorkshopBtn,
   );
   appRoot.append(crowdDock);
@@ -1642,6 +2102,11 @@ async function bootstrapBrowserPlayground(
       {
         onSnapshot(snapshot, mode) {
           slot.pill?.setMode(mode);
+          if (petId === "main") {
+            browserPluginManager?.notifyPetSnapshot(
+              slot.controller.getPluginSnapshot(),
+            );
+          }
           if (petId === activePetId) {
             browserModal?.updateTelemetry(
               snapshot.kpm,
@@ -1698,7 +2163,15 @@ async function bootstrapBrowserPlayground(
             wallContact: null,
           });
         },
+        onDoubleClick() {
+          if (!isBuddy) {
+            browserOverlayDock?.toggleQuickTray();
+          }
+        },
         onContextMenu() {
+          if (!isBuddy) {
+            browserOverlayDock?.closeQuickTray(true);
+          }
           openSettingsFor(petId);
         },
       },
@@ -1710,6 +2183,7 @@ async function bootstrapBrowserPlayground(
       false,
       {
         onOpenSettings() {
+          browserOverlayDock?.closeQuickTray(true);
           openSettingsFor(petId);
         },
         onSleepToggle() {
@@ -1792,7 +2266,14 @@ async function bootstrapBrowserPlayground(
     if (activePetId === "main") {
       mainSettings = next;
       saveSettings(mainSettings);
-      petSlots.get("main")?.controller.applySettings(mainSettings);
+      const mainSlotRef = petSlots.get("main");
+      if (mainSlotRef) {
+        mainSlotRef.controller.applySettings(mainSettings);
+        mainSlotRef.shell.style.setProperty(
+          "--pet-body-offset-x",
+          `${mainSlotRef.controller.getBodyCenterOffsetPx()}px`,
+        );
+      }
       if (globalChanged && buddies.length > 0) {
         buddies = buddies.map((b) => {
           const merged = mergeSharedGlobalSettings(b.settings, mainSettings);
@@ -1840,18 +2321,6 @@ async function bootstrapBrowserPlayground(
   browserModal = new DeskWorkshopUI(appRoot, mainSettings, "modal", {
     onChange(next) {
       applyBrowserSettings(next);
-    },
-    onImportJson(text) {
-      const targetSlot = petSlots.get(activePetId) ?? petSlots.get("main")!;
-      const imported = targetSlot.controller.importCreatureJson(text);
-      const current = getSettingsFor(activePetId);
-      applyBrowserSettings({
-        ...current,
-        presetId: "custom",
-        customConfig: null,
-        customBundle: imported.bundle,
-      });
-      return { customAttachmentCount: imported.customAttachmentCount };
     },
     onClearCustom() {
       const targetSlot = petSlots.get(activePetId) ?? petSlots.get("main")!;
@@ -1926,6 +2395,9 @@ async function bootstrapBrowserPlayground(
       crowd.arrangeLineup();
       browserModal.showToast("小伙伴已排排坐好啦");
     },
+    onPluginCommand(command) {
+      void browserPluginManager?.handleIpcCommand(command);
+    },
     onResetPosition() {
       crowd.arrangeLineup();
     },
@@ -1969,9 +2441,69 @@ async function bootstrapBrowserPlayground(
   crowd.arrangeLineup();
   syncDockAndRoster();
 
+  const mainSlot = petSlots.get("main");
+  if (mainSlot) {
+    mainSlot.shell.style.setProperty(
+      "--pet-body-offset-x",
+      `${mainSlot.controller.getBodyCenterOffsetPx()}px`,
+    );
+    browserOverlayDock = new PluginOverlayDock(
+      mainSlot.shell,
+      () => getPetSize(),
+      {
+        onAction(pluginId, slotId, actionId, itemId) {
+          browserPluginManager?.handleOverlayInteraction(
+            pluginId,
+            slotId,
+            actionId,
+            itemId,
+          );
+        },
+        onQuickAction(pluginId, actionId, payload) {
+          void browserPluginManager?.invokePluginAction(
+            pluginId,
+            actionId,
+            payload,
+          );
+        },
+        onQuickTrayOpen() {
+          mainSlot.controller.pluginImpulse("__quick_burst__", {
+            y: -0.58,
+            squash: -0.24,
+          });
+        },
+        onOpenPluginsCenter() {
+          openSettingsFor("main", "plugins");
+        },
+      },
+    );
+    browserOverlayDock.root.classList.add("browser-floating-dock");
+
+    browserPluginManager = new PluginManager(mainSlot.controller, bridge, {
+      onOverlayChange(cards) {
+        browserOverlayDock?.setCards(cards);
+      },
+      onQuickActionsChange(actions) {
+        browserOverlayDock?.setQuickActions(actions);
+        mainSlot.pill.setQuickActionCount(actions.length);
+      },
+      onSnapshotChange(snapshot) {
+        browserModal.setPluginSnapshot(snapshot);
+      },
+      onToast(message) {
+        if (browserModal.isOpen()) browserModal.showToast(message);
+        else mainSlot.pill.showToast(message);
+      },
+    });
+    void browserPluginManager.init(BUILTIN_PLUGINS);
+  }
+
   dockAddBtn.addEventListener("click", () => addBrowserBuddy());
   dockGreetBtn.addEventListener("click", () => crowd.triggerGroupGreet());
   dockArrangeBtn.addEventListener("click", () => crowd.arrangeLineup());
+  dockPluginsBtn.addEventListener("click", () =>
+    openSettingsFor(activePetId, "plugins"),
+  );
   dockWorkshopBtn.addEventListener("click", () => openSettingsFor(activePetId));
 
   const hint = document.createElement("div");
@@ -2038,7 +2570,7 @@ async function bootstrap() {
 }
 
 void bootstrap().catch((err) => {
-  console.error("Mofli Deskpet bootstrap failed:", err);
+  console.error("Mofli bootstrap failed:", err);
   const appRoot = document.getElementById("app");
   if (!appRoot) return;
   document.body.classList.add("settings-window");

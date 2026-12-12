@@ -2141,18 +2141,21 @@ dependencies = [
 
 [[package]]
 name = "mofli-deskpet"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tokio",
+ "url",
  "windows-sys 0.59.0",
 ]
 

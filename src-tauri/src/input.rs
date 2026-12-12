@@ -75,8 +75,13 @@ fn compute_relative_gaze(
     if let Some(win) = app.get_webview_window("main") {
         if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
             let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
-            let cx = (pos.x as f64 + size.width as f64 * 0.5) / scale;
-            let cy = (pos.y as f64 + size.height as f64 * 0.42) / scale;
+            let (extra_left, extra_right, extra_top) = crate::main_overlay_insets(app);
+            let pet_x = pos.x as f64 / scale + extra_left;
+            let pet_y = pos.y as f64 / scale + extra_top;
+            let pet_w = (size.width as f64 / scale - extra_left - extra_right).max(80.0);
+            let pet_h = (size.height as f64 / scale - extra_top).max(80.0);
+            let cx = pet_x + pet_w * 0.5;
+            let cy = pet_y + pet_h * 0.42;
             let radius_x = (screen_w * 0.35).max(260.0);
             let radius_y = (screen_h * 0.35).max(220.0);
             let rx = ((cursor_x - cx) / radius_x).clamp(-1.0, 1.0);

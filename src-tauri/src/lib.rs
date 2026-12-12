@@ -1,4 +1,7 @@
+mod gateway;
+mod hosts;
 mod input;
+mod plugins;
 
 use input::PermissionStatus;
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,128 @@ struct TrayUpdateMenuState {
     check_update_item: Mutex<Option<MenuItem<Wry>>>,
 }
 
+struct PendingStudioImportsState {
+    ready: AtomicBool,
+    queue: Mutex<Vec<gateway::StudioImportEventPayload>>,
+}
+
+fn parse_studio_deep_link(raw_url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("mofli-deskpet") {
+        return None;
+    }
+    let action = parsed.host_str().unwrap_or("").trim().to_ascii_lowercase();
+    let path_action = parsed.path().trim_matches('/').to_ascii_lowercase();
+    if action != "import" && path_action != "import" {
+        return None;
+    }
+    let mut id: Option<String> = None;
+    let mut mode = "replace-main".to_string();
+    for (k, v) in parsed.query_pairs() {
+        if k == "id" {
+            let trimmed = v.trim();
+            if trimmed.len() >= 4
+                && trimmed.len() <= 40
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                id = Some(trimmed.to_string());
+            }
+        } else if k == "mode" {
+            let m = v.trim();
+            if matches!(m, "replace-main" | "add-buddy" | "save-preset") {
+                mode = m.to_string();
+            }
+        }
+    }
+    id.map(|clean_id| (clean_id, mode))
+}
+
+fn dispatch_or_queue_studio_import(
+    app: &AppHandle,
+    payload: gateway::StudioImportEventPayload,
+) {
+    if let Some(state) = app.try_state::<PendingStudioImportsState>() {
+        if !state.ready.load(Ordering::Acquire) {
+            if let Ok(mut guard) = state.queue.lock() {
+                guard.push(payload);
+            }
+            return;
+        }
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.emit("studio-import-creature", payload);
+    }
+}
+
+fn handle_deep_link_url(app: &AppHandle, raw_url: &str) {
+    let Some((creation_id, mode)) = parse_studio_deep_link(raw_url) else {
+        return;
+    };
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent(concat!("Mofli-Deskpet/", env!("CARGO_PKG_VERSION")))
+            .build()
+        else {
+            return;
+        };
+
+        for url in hosts::studio_creation_urls(&creation_id) {
+            let Ok(resp) = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            let Some(bundle) = val.get("bundle").cloned() else {
+                continue;
+            };
+            let name = val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            dispatch_or_queue_studio_import(
+                &app_handle,
+                gateway::StudioImportEventPayload {
+                    request_id: String::new(),
+                    bundle,
+                    mode,
+                    name,
+                },
+            );
+            break;
+        }
+    });
+}
+
+#[tauri::command]
+fn take_pending_studio_imports(
+    state: tauri::State<'_, PendingStudioImportsState>,
+) -> Vec<gateway::StudioImportEventPayload> {
+    state.ready.store(true, Ordering::Release);
+    if let Ok(mut guard) = state.queue.lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        Vec::new()
+    }
+}
+
 struct PetDragOrigin {
     start_x: f64,
     start_y: f64,
@@ -31,6 +156,29 @@ struct PetDragOrigin {
 
 struct PetDragState {
     active: Mutex<HashMap<String, PetDragOrigin>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MainOverlayInsets {
+    pub scale: f64,
+    pub extra_left: f64,
+    pub extra_right: f64,
+    pub extra_top: f64,
+}
+
+pub struct MainOverlayState {
+    pub inner: Mutex<MainOverlayInsets>,
+}
+
+pub fn main_overlay_insets(app: &AppHandle) -> (f64, f64, f64) {
+    app.try_state::<MainOverlayState>()
+        .and_then(|s| {
+            s.inner
+                .lock()
+                .ok()
+                .map(|g| (g.extra_left, g.extra_right, g.extra_top))
+        })
+        .unwrap_or((0.0, 0.0, 0.0))
 }
 
 static SETTINGS_CREATING: AtomicBool = AtomicBool::new(false);
@@ -126,22 +274,28 @@ struct WindowMotionPayload {
     contact: Option<BodyContactPayload>,
 }
 
-fn has_updater_pubkey(app: &AppHandle) -> bool {
-    app.config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|v| v.get("pubkey"))
+fn has_updater_configured(app: &AppHandle) -> bool {
+    let Some(updater) = app.config().plugins.0.get("updater") else {
+        return false;
+    };
+    let has_pubkey = updater
+        .get("pubkey")
         .and_then(|v| v.as_str())
         .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let has_endpoints = updater
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .map(|arr| !arr.is_empty())
+        .unwrap_or(false);
+    has_pubkey && has_endpoints
 }
 
 #[tauri::command]
 fn get_app_meta(app: AppHandle) -> AppMeta {
     AppMeta {
         version: app.package_info().version.to_string(),
-        updater_configured: has_updater_pubkey(&app),
+        updater_configured: has_updater_configured(&app),
         platform: std::env::consts::OS,
         arch: std::env::consts::ARCH,
     }
@@ -150,12 +304,7 @@ fn get_app_meta(app: AppHandle) -> AppMeta {
 #[tauri::command]
 async fn fetch_update_json(url: String) -> Result<String, String> {
     let trimmed = url.trim();
-    const ALLOWED_PREFIXES: &[&str] = &[
-        "https://mofli.superun.yun/latest.json",
-        "https://data.jsdelivr.com/v1/packages/gh/iHeyTang/mofli-deskpet",
-        "https://api.github.com/repos/iHeyTang/mofli-deskpet/",
-    ];
-    if !ALLOWED_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+    if !hosts::is_allowed_update_url(trimmed) {
         return Err("不允许的更新检测地址".to_string());
     }
 
@@ -163,7 +312,7 @@ async fn fetch_update_json(url: String) -> Result<String, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(7))
+        .timeout(std::time::Duration::from_secs(12))
         .user_agent(concat!("Mofli-Deskpet/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("初始化网络请求失败: {e}"))?;
@@ -197,6 +346,320 @@ async fn fetch_update_json(url: String) -> Result<String, String> {
         return Err("返回内容不是 JSON".to_string());
     }
     Ok(text)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadInstallerRequest {
+    url: String,
+    file_name: String,
+    expected_size: Option<u64>,
+    expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallerDownloadProgressPayload {
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    percent: u8,
+    stage: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadInstallerResult {
+    file_path: String,
+    file_name: String,
+    verified_sha256: bool,
+    reused_existing: bool,
+}
+
+fn sanitize_installer_filename(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 180 {
+        return Err("无效的安装包文件名".to_string());
+    }
+    if name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err("安装包文件名包含非法路径字符".to_string());
+    }
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".dmg") || lower.ends_with(".exe") || lower.ends_with(".msi")) {
+        return Err("仅允许下载 .dmg / .exe / .msi 安装包".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn normalize_sha256(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安装包 SHA-256 摘要格式无效".to_string());
+    }
+    Ok(Some(lower))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn file_matches_digest(
+    path: &std::path::Path,
+    expected_size: Option<u64>,
+    expected_sha256: &str,
+) -> Option<u64> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
+    if let Some(exp_size) = expected_size {
+        if size != exp_size {
+            return None;
+        }
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hex_lower(&hasher.finalize());
+    if digest == expected_sha256 {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+fn open_local_installer(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("无法打开安装包: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path_str = path.to_string_lossy().to_string();
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path_str])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法启动安装程序: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("无法打开安装包: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn download_and_open_installer(
+    app: AppHandle,
+    req: DownloadInstallerRequest,
+) -> Result<DownloadInstallerResult, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+
+    let trimmed_url = req.url.trim();
+    if !hosts::is_allowed_download_url(trimmed_url) {
+        return Err("不允许的安装包下载地址".to_string());
+    }
+    let safe_name = sanitize_installer_filename(&req.file_name)?;
+    let expected_sha = normalize_sha256(req.expected_sha256.as_deref())?;
+
+    let target_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .unwrap_or_else(|| std::env::temp_dir().join("MofliDeskpetUpdates"));
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
+
+    let final_path = target_dir.join(&safe_name);
+    let emit_progress = |downloaded_bytes: u64, total_bytes: Option<u64>, percent: u8, stage| {
+        let _ = app.emit(
+            "deskpet-update-download-progress",
+            InstallerDownloadProgressPayload {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+                stage,
+            },
+        );
+    };
+
+    // Reuse an already-downloaded file only when SHA-256 matches the official manifest.
+    if let Some(ref exp_sha) = expected_sha {
+        if let Some(existing_size) = file_matches_digest(&final_path, req.expected_size, exp_sha) {
+            emit_progress(existing_size, Some(existing_size), 100, "opening");
+            open_local_installer(&final_path)?;
+            return Ok(DownloadInstallerResult {
+                file_path: final_path.to_string_lossy().to_string(),
+                file_name: safe_name,
+                verified_sha256: true,
+                reused_existing: true,
+            });
+        }
+    }
+
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("下载重定向次数过多")
+        } else if hosts::is_allowed_download_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("不允许的下载跳转地址")
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(redirect_policy)
+        .user_agent(concat!("Mofli-Deskpet/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("初始化下载请求失败: {e}"))?;
+
+    emit_progress(0, req.expected_size, 0, "downloading");
+
+    let mut resp = client
+        .get(trimmed_url)
+        .send()
+        .await
+        .map_err(|e| format!("下载请求失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("安装包下载失败（HTTP {}）", resp.status().as_u16()));
+    }
+
+    let total_bytes = resp.content_length().or(req.expected_size);
+    let part_path = target_dir.join(format!("{safe_name}.mofli-part"));
+    let _ = std::fs::remove_file(&part_path);
+
+    let file = std::fs::File::create(&part_path).map_err(|e| format!("无法创建临时安装包: {e}"))?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_percent: u8 = 0;
+    let mut last_emit = Instant::now();
+
+    let download_result: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("下载流中断: {e}"))?
+        {
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            if downloaded_bytes > MAX_INSTALLER_BYTES {
+                return Err("安装包体积超出安全限制".to_string());
+            }
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("写入安装包失败: {e}"))?;
+            hasher.update(&chunk);
+
+            let percent = match total_bytes {
+                Some(total) if total > 0 => {
+                    ((downloaded_bytes.saturating_mul(98)) / total).min(98) as u8
+                }
+                _ => last_percent.saturating_add(1).min(95),
+            };
+            if percent > last_percent || last_emit.elapsed().as_millis() >= 120 {
+                last_percent = percent;
+                last_emit = Instant::now();
+                emit_progress(downloaded_bytes, total_bytes, percent, "downloading");
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("保存安装包失败: {e}"))?;
+        Ok(())
+    }
+    .await;
+
+    drop(writer);
+    if let Err(err) = download_result {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    if downloaded_bytes == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("下载的安装包为空".to_string());
+    }
+
+    emit_progress(downloaded_bytes, total_bytes, 99, "verifying");
+
+    if let Some(exp_size) = req.expected_size {
+        if downloaded_bytes != exp_size {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!(
+                "安装包大小校验失败（预期 {exp_size} 字节，实际 {downloaded_bytes} 字节）"
+            ));
+        }
+    }
+
+    let mut verified_sha256 = false;
+    if let Some(ref exp_sha) = expected_sha {
+        let actual_sha = hex_lower(&hasher.finalize());
+        if &actual_sha != exp_sha {
+            let _ = std::fs::remove_file(&part_path);
+            return Err("安装包 SHA-256 校验未通过，已自动删除".to_string());
+        }
+        verified_sha256 = true;
+    }
+
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    std::fs::rename(&part_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("保存安装包失败: {e}")
+    })?;
+
+    emit_progress(downloaded_bytes, total_bytes, 100, "opening");
+    open_local_installer(&final_path)?;
+
+    Ok(DownloadInstallerResult {
+        file_path: final_path.to_string_lossy().to_string(),
+        file_name: safe_name,
+        verified_sha256,
+        reused_existing: false,
+    })
 }
 
 #[tauri::command]
@@ -351,10 +814,110 @@ fn resize_pet_window_anchored(
 #[tauri::command]
 fn set_window_scale(app: AppHandle, scale: f64) -> Result<(), String> {
     let clamped = scale.clamp(0.65, 1.8);
+    let (extra_left, extra_right, extra_top) =
+        if let Some(state) = app.try_state::<MainOverlayState>() {
+            if let Ok(mut guard) = state.inner.lock() {
+                guard.scale = clamped;
+                (guard.extra_left, guard.extra_right, guard.extra_top)
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
     let target_w = BASE_WINDOW_W * clamped;
     let target_h = BASE_WINDOW_H * clamped;
     for id in ALL_PET_WINDOWS {
-        let _ = resize_pet_window_anchored(&app, id, target_w, target_h);
+        if *id == "main" {
+            let _ = resize_pet_window_anchored(
+                &app,
+                id,
+                target_w + extra_left + extra_right,
+                target_h + extra_top,
+            );
+        } else {
+            let _ = resize_pet_window_anchored(&app, id, target_w, target_h);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_main_overlay_insets(
+    app: AppHandle,
+    extra_left: f64,
+    extra_right: f64,
+    extra_top: f64,
+) -> Result<(), String> {
+    let clamped_left = extra_left.clamp(0.0, 220.0).round();
+    let clamped_right = extra_right.clamp(0.0, 220.0).round();
+    let clamped_top = extra_top.clamp(0.0, 360.0).round();
+
+    let (scale, prev_left, prev_top) = if let Some(state) = app.try_state::<MainOverlayState>() {
+        if let Ok(mut guard) = state.inner.lock() {
+            if (guard.extra_left - clamped_left).abs() < 0.5
+                && (guard.extra_right - clamped_right).abs() < 0.5
+                && (guard.extra_top - clamped_top).abs() < 0.5
+            {
+                return Ok(());
+            }
+            let prev_l = guard.extra_left;
+            let prev_t = guard.extra_top;
+            guard.extra_left = clamped_left;
+            guard.extra_right = clamped_right;
+            guard.extra_top = clamped_top;
+            (guard.scale, prev_l, prev_t)
+        } else {
+            (1.0, 0.0, 0.0)
+        }
+    } else {
+        (1.0, 0.0, 0.0)
+    };
+
+    if let Some(win) = app.get_webview_window("main") {
+        let scale_factor = win.scale_factor().unwrap_or(1.0).max(0.5);
+        let old_pos = win.outer_position().ok();
+        let target_w = (BASE_WINDOW_W * scale + clamped_left + clamped_right).round();
+        let target_h = (BASE_WINDOW_H * scale + clamped_top).round();
+
+        win.set_size(LogicalSize::new(target_w, target_h))
+            .map_err(|e| e.to_string())?;
+
+        if let Some(pos) = old_pos {
+            // Preserve the exact screen coordinates of the pet box (win_pos + prev_insets)
+            let pet_x = (pos.x as f64 / scale_factor) + prev_left;
+            let pet_y = (pos.y as f64 / scale_factor) + prev_top;
+            let mut new_x = pet_x - clamped_left;
+            let mut new_y = pet_y - clamped_top;
+
+            if let Ok(Some(monitor)) = win.current_monitor() {
+                let ms = monitor.scale_factor().max(1.0);
+                let wa = monitor.work_area();
+                let mx = wa.position.x as f64 / ms;
+                let my = wa.position.y as f64 / ms;
+                let mw = wa.size.width as f64 / ms;
+                let mh = wa.size.height as f64 / ms;
+                new_x = new_x.clamp(mx + 4.0, (mx + mw - target_w - 4.0).max(mx + 4.0));
+                new_y = new_y.clamp(my + 4.0, (my + mh - target_h + 16.0).max(my + 4.0));
+            }
+            let _ = win.set_position(LogicalPosition::new(new_x.round(), new_y.round()));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_plugin_snapshot(app: AppHandle, payload: String) -> Result<(), String> {
+    if let Some(settings) = app.get_webview_window("settings") {
+        let _ = settings.emit("deskpet-plugin-snapshot", payload);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn send_plugin_command(app: AppHandle, payload: String) -> Result<(), String> {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.emit("deskpet-plugin-command", payload);
     }
     Ok(())
 }
@@ -387,11 +950,17 @@ fn read_pet_window_rect(app: &AppHandle, id: &str) -> Option<CrowdWindowRect> {
     let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
     let pos = win.outer_position().ok()?;
     let size = win.outer_size().ok()?;
+    let (extra_left, extra_right, extra_top) = if id == "main" {
+        main_overlay_insets(app)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let pet_w = (size.width as f64 / scale - extra_left - extra_right).max(80.0);
     Some(CrowdWindowRect {
         id: id.to_string(),
-        x: pos.x as f64 / scale,
-        y: pos.y as f64 / scale,
-        size: (size.width as f64 / scale).max(80.0),
+        x: pos.x as f64 / scale + extra_left,
+        y: pos.y as f64 / scale + extra_top,
+        size: pet_w,
     })
 }
 
@@ -442,6 +1011,7 @@ fn ensure_buddy_window_inner(
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
         .focused(false)
+        .accept_first_mouse(true)
         .visible(true);
 
     let win = builder.build().map_err(|e| e.to_string())?;
@@ -485,12 +1055,21 @@ fn close_buddy_window(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn sync_crowd_positions(app: AppHandle, updates: Vec<CrowdPosUpdate>) -> Result<(), String> {
+    let (extra_left, _extra_right, extra_top) = main_overlay_insets(&app);
     for upd in updates {
         if !is_valid_pet_window(&upd.id) {
             continue;
         }
         if let Some(win) = app.get_webview_window(&upd.id) {
-            let _ = win.set_position(LogicalPosition::new(upd.x.round(), upd.y.round()));
+            let (ox, oy) = if upd.id == "main" {
+                (extra_left, extra_top)
+            } else {
+                (0.0, 0.0)
+            };
+            let _ = win.set_position(LogicalPosition::new(
+                (upd.x - ox).round(),
+                (upd.y - oy).round(),
+            ));
         }
     }
     Ok(())
@@ -581,10 +1160,9 @@ fn ensure_and_show_settings(
     let mut builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
         .title("Mofli 桌宠工坊")
         .inner_size(SETTINGS_WINDOW_W, SETTINGS_WINDOW_H)
-        .min_inner_size(760.0, 560.0)
+        .min_inner_size(780.0, 560.0)
         .background_color(Color(249, 246, 240, 255))
         .resizable(true)
-        .decorations(true)
         .shadow(true)
         .center()
         .visible(true);
@@ -592,18 +1170,35 @@ fn ensure_and_show_settings(
     #[cfg(target_os = "macos")]
     {
         builder = builder
+            .decorations(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.decorations(false);
+    }
+
     let win = builder.build().map_err(|e| e.to_string())?;
     let win_clone = win.clone();
-    win.on_window_event(move |event| {
-        if let WindowEvent::CloseRequested { api, .. } = event {
+    let last_maximized = std::sync::Arc::new(AtomicBool::new(false));
+    let last_max_clone = last_maximized.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             let _ = win_clone.emit("settings-hidden", ());
             let _ = win_clone.hide();
         }
+        WindowEvent::Resized(_) => {
+            if let Ok(is_max) = win_clone.is_maximized() {
+                let prev = last_max_clone.swap(is_max, Ordering::AcqRel);
+                if prev != is_max {
+                    let _ = win_clone.emit("settings-maximized", is_max);
+                }
+            }
+        }
+        _ => {}
     });
 
     let _ = win.set_focus();
@@ -662,6 +1257,31 @@ fn close_settings_window(app: AppHandle) -> Result<(), String> {
         let _ = win.hide();
     }
     Ok(())
+}
+
+#[tauri::command]
+fn minimize_settings_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.minimize();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_maximize_settings_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("settings") {
+        let currently_max = win.is_maximized().unwrap_or(false);
+        if currently_max {
+            let _ = win.unmaximize();
+            let _ = win.emit("settings-maximized", false);
+            return Ok(false);
+        } else {
+            let _ = win.maximize();
+            let _ = win.emit("settings-maximized", true);
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[tauri::command]
@@ -769,10 +1389,15 @@ fn begin_pet_drag(app: AppHandle, window_id: Option<String>) -> Result<CrowdWind
     let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
     let pos = win.outer_position().map_err(|e| e.to_string())?;
     let size = win.outer_size().map_err(|e| e.to_string())?;
-    let start_x = pos.x as f64 / scale;
-    let start_y = pos.y as f64 / scale;
-    let win_w = size.width as f64 / scale;
-    let win_h = size.height as f64 / scale;
+    let (extra_left, extra_right, extra_top) = if id == "main" {
+        main_overlay_insets(&app)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let start_x = pos.x as f64 / scale + extra_left;
+    let start_y = pos.y as f64 / scale + extra_top;
+    let win_w = (size.width as f64 / scale - extra_left - extra_right).max(80.0);
+    let win_h = (size.height as f64 / scale - extra_top).max(80.0);
 
     if let Some(state) = app.try_state::<PetDragState>() {
         if let Ok(mut guard) = state.active.lock() {
@@ -970,7 +1595,15 @@ fn update_pet_drag(
         }
     }
 
-    let _ = win.set_position(LogicalPosition::new(clamped_x.round(), clamped_y.round()));
+    let (extra_left, _extra_right, extra_top) = if id == "main" {
+        main_overlay_insets(&app)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let _ = win.set_position(LogicalPosition::new(
+        (clamped_x - extra_left).round(),
+        (clamped_y - extra_top).round(),
+    ));
     Ok(WindowMotionPayload {
         x: clamped_x,
         y: clamped_y,
@@ -1101,13 +1734,22 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder
-            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+                let mut handled_deep_link = false;
+                for arg in &args {
+                    if arg.starts_with("mofli-deskpet://") {
+                        handle_deep_link_url(app, arg);
+                        handled_deep_link = true;
+                    }
+                }
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
-                let _ = app.emit("deskpet-tray", "second-instance");
+                if !handled_deep_link {
+                    let _ = app.emit("deskpet-tray", "second-instance");
+                }
             }))
             .plugin(tauri_plugin_autostart::init(
                 tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -1119,13 +1761,27 @@ pub fn run() {
         .manage(TrayUpdateMenuState {
             check_update_item: Mutex::new(None),
         })
+        .manage(PendingStudioImportsState {
+            ready: AtomicBool::new(false),
+            queue: Mutex::new(Vec::new()),
+        })
         .manage(PetDragState {
             active: Mutex::new(HashMap::new()),
         })
+        .manage(MainOverlayState {
+            inner: Mutex::new(MainOverlayInsets {
+                scale: 1.0,
+                extra_left: 0.0,
+                extra_right: 0.0,
+                extra_top: 0.0,
+            }),
+        })
+        .manage(gateway::GatewayState::new())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             get_app_meta,
             fetch_update_json,
+            download_and_open_installer,
             open_external_url,
             set_tray_update_label,
             get_input_permission,
@@ -1135,6 +1791,22 @@ pub fn run() {
             set_autostart_enabled,
             set_click_through,
             set_window_scale,
+            set_main_overlay_insets,
+            sync_plugin_snapshot,
+            send_plugin_command,
+            gateway::get_gateway_info,
+            gateway::sync_gateway_registry,
+            gateway::respond_gateway_http,
+            gateway::respond_gateway_mcp,
+            gateway::respond_studio_import,
+            gateway::respond_studio_equip,
+            gateway::respond_vault_sync,
+            take_pending_studio_imports,
+            plugins::list_external_plugins,
+            plugins::install_external_plugin,
+            plugins::remove_external_plugin,
+            plugins::open_plugins_dir,
+            plugins::apply_config_assist,
             get_desktop_work_area,
             get_pet_window_rects,
             spawn_buddy_window,
@@ -1143,6 +1815,8 @@ pub fn run() {
             emit_crowd_event,
             open_settings_window,
             close_settings_window,
+            minimize_settings_window,
+            toggle_maximize_settings_window,
             sync_settings,
             send_pet_command,
             publish_telemetry,
@@ -1155,7 +1829,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-            if has_updater_pubkey(app.handle()) {
+            if has_updater_configured(app.handle()) {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
             }
@@ -1163,8 +1837,80 @@ pub fn run() {
             position_bottom_right(app.handle());
             setup_tray(app)?;
             input::spawn_listener(app.handle().clone());
+
+            // Always start loopback Studio & Plugin gateway so website 1-click import works immediately
+            let gw_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(gw) = gw_app.try_state::<gateway::GatewayState>() {
+                    gw.ensure_started(gw_app.clone()).await;
+                }
+            });
+
+            // Handle any mofli-deskpet:// deep link passed on cold launch (Windows/Linux)
+            for arg in std::env::args().skip(1) {
+                if arg.starts_with("mofli-deskpet://") {
+                    handle_deep_link_url(app.handle(), &arg);
+                }
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Mofli Deskpet");
+        .build(tauri::generate_context!())
+        .expect("error while building Mofli")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                for url in urls {
+                    handle_deep_link_url(app_handle, url.as_str());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_installer_filenames_strictly() {
+        assert_eq!(
+            sanitize_installer_filename("Mofli.Deskpet_0.2.0_aarch64.dmg").unwrap(),
+            "Mofli.Deskpet_0.2.0_aarch64.dmg"
+        );
+        assert_eq!(
+            sanitize_installer_filename("Mofli.Deskpet_0.2.0_x64-setup.exe").unwrap(),
+            "Mofli.Deskpet_0.2.0_x64-setup.exe"
+        );
+        assert!(sanitize_installer_filename("../evil.dmg").is_err());
+        assert!(sanitize_installer_filename("a/b.dmg").is_err());
+        assert!(sanitize_installer_filename("script.sh").is_err());
+    }
+
+    #[test]
+    fn validates_optional_sha256_digests() {
+        let valid = "8A9084094936A40CAA9BEAF80567DA77B6FBB5688A8308EDB0A63A5EFA48B625";
+        assert_eq!(
+            normalize_sha256(Some(valid)).unwrap().as_deref(),
+            Some("8a9084094936a40caa9beaf80567da77b6fbb5688a8308edb0a63a5efa48b625")
+        );
+        assert_eq!(normalize_sha256(None).unwrap(), None);
+        assert_eq!(normalize_sha256(Some("   ")).unwrap(), None);
+        assert!(normalize_sha256(Some("not-hex")).is_err());
+        assert!(normalize_sha256(Some("abcd")).is_err());
+    }
+
+    #[test]
+    fn parses_valid_studio_deep_links() {
+        assert_eq!(
+            parse_studio_deep_link("mofli-deskpet://import?id=mf_abc12345&mode=add-buddy"),
+            Some(("mf_abc12345".to_string(), "add-buddy".to_string()))
+        );
+        assert_eq!(
+            parse_studio_deep_link("mofli-deskpet://import?id=mf_abc12345"),
+            Some(("mf_abc12345".to_string(), "replace-main".to_string()))
+        );
+        assert_eq!(parse_studio_deep_link("mofli-deskpet://import?id=../bad"), None);
+        assert_eq!(parse_studio_deep_link("https://mofli.superun.yun/studio"), None);
+    }
 }

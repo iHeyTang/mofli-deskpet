@@ -7,10 +7,24 @@ import type {
   InputPermissionStatus,
   WindowMotionEvent,
 } from "../types.js";
+import type {
+  ConfigAssistRequest,
+  ConfigAssistResult,
+  ExternalPluginRecord,
+  GatewayHttpRequest,
+  GatewayHttpResponse,
+  GatewayInfo,
+  GatewayMcpCallRequest,
+  GatewayMcpCallResponse,
+  McpToolSpec,
+  PluginIpcCommand,
+  PluginManagerSnapshot,
+} from "../plugins/types.js";
 import {
   buildReleaseTagUrl,
   fetchLatestUpdateChinaFirst,
   OFFICIAL_DOWNLOAD_PAGE_URL,
+  OFFICIAL_WEBSITE_URL,
 } from "./updater.js";
 
 export type TrayAction =
@@ -50,16 +64,89 @@ export interface SettingsShowEvent {
   petId?: string | null;
 }
 
+export type UpdateDownloadStage = "downloading" | "verifying" | "opening";
+
+export interface InstallerDownloadResult {
+  filePath: string;
+  fileName: string;
+  verifiedSha256: boolean;
+  reusedExisting: boolean;
+}
+
 export interface PendingUpdate {
   version: string;
-  mode: "auto" | "manual";
+  mode: "auto" | "installer" | "manual";
   body?: string;
+  publishedAt?: string;
   releaseUrl: string;
   downloadUrl: string;
   websiteUrl: string;
+  installerUrl?: string;
   assetName?: string;
+  assetSizeBytes?: number;
+  assetSha256?: string;
+  mirrored?: boolean;
   fallbackReason?: string;
-  install?(onProgress?: (percent: number) => void): Promise<void>;
+  install?(
+    onProgress?: (percent: number, stage?: UpdateDownloadStage) => void,
+  ): Promise<InstallerDownloadResult | void>;
+}
+
+export interface StudioImportRequest {
+  requestId: string;
+  bundle: unknown;
+  mode: "replace-main" | "add-buddy" | "save-preset";
+  name?: string;
+}
+
+export interface StudioImportResponse {
+  ok: boolean;
+  petName?: string;
+  mode?: string;
+  customAttachmentCount?: number;
+  savedPresetId?: string;
+  error?: string;
+}
+
+export interface StudioEquipRequest {
+  requestId: string;
+  kind: "pet" | "accessory" | "prop" | "plugin";
+  title: string;
+  payload: unknown;
+  mode?: "replace-main" | "add-buddy" | "save-preset";
+}
+
+export interface StudioEquipResponse {
+  ok: boolean;
+  kind?: string;
+  appliedName?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface VaultSyncItemInput {
+  id: string;
+  kind: "pet" | "accessory" | "prop" | "plugin";
+  title: string;
+  description?: string;
+  payload: Record<string, unknown>;
+  previewMeta?: Record<string, unknown>;
+}
+
+export interface VaultSyncRequest {
+  requestId: string;
+  items: VaultSyncItemInput[];
+}
+
+export interface VaultSyncResponse {
+  ok: boolean;
+  syncedPets?: number;
+  syncedAccessories?: number;
+  syncedProps?: number;
+  syncedPlugins?: number;
+  totalSynced?: number;
+  errors?: string[];
+  error?: string;
 }
 
 export interface DesktopBridge {
@@ -73,6 +160,7 @@ export interface DesktopBridge {
   onPrivacyShield(cb: (ev: PrivacyShieldEvent) => void): () => void;
   onSettingsShown(cb: (payload: SettingsShowEvent) => void): () => void;
   onSettingsHidden(cb: () => void): () => void;
+  onSettingsMaximized(cb: (maximized: boolean) => void): () => void;
   getAppMeta(): Promise<AppMetaInfo>;
   checkForUpdate(meta?: AppMetaInfo): Promise<PendingUpdate | null>;
   openExternalUrl(url: string): Promise<void>;
@@ -84,6 +172,57 @@ export interface DesktopBridge {
   setAutostartEnabled(enabled: boolean): Promise<boolean>;
   setClickThrough(enabled: boolean): Promise<void>;
   setWindowScale(scale: number): Promise<void>;
+  setMainOverlayInsets(
+    extraLeft: number,
+    extraRight: number,
+    extraTop: number,
+  ): Promise<void>;
+  getGatewayInfo(): Promise<GatewayInfo>;
+  syncGatewayRegistry(
+    routes: readonly { pluginId: string; route: string }[],
+    mcpTools: readonly { pluginId: string; spec: McpToolSpec }[],
+  ): Promise<GatewayInfo>;
+  onGatewayHttpRequest(cb: (req: GatewayHttpRequest) => void): () => void;
+  respondGatewayHttp(
+    requestId: string,
+    response: GatewayHttpResponse,
+  ): Promise<void>;
+  onGatewayMcpCall(cb: (req: GatewayMcpCallRequest) => void): () => void;
+  respondGatewayMcp(
+    requestId: string,
+    response: GatewayMcpCallResponse,
+  ): Promise<void>;
+  onStudioImport(cb: (req: StudioImportRequest) => void): () => void;
+  respondStudioImport(
+    requestId: string,
+    response: StudioImportResponse,
+  ): Promise<void>;
+  takePendingStudioImports(): Promise<StudioImportRequest[]>;
+  onStudioEquip(cb: (req: StudioEquipRequest) => void): () => void;
+  respondStudioEquip(
+    requestId: string,
+    response: StudioEquipResponse,
+  ): Promise<void>;
+  onVaultSync(cb: (req: VaultSyncRequest) => void): () => void;
+  respondVaultSync(
+    requestId: string,
+    response: VaultSyncResponse,
+  ): Promise<void>;
+  listExternalPlugins(): Promise<{
+    pluginsDir: string | null;
+    records: ExternalPluginRecord[];
+  }>;
+  installExternalPlugin(
+    manifestJson: string,
+    entryCode: string,
+  ): Promise<{ id: string; dirPath: string }>;
+  removeExternalPlugin(pluginId: string): Promise<void>;
+  openPluginsDir(): Promise<void>;
+  applyConfigAssist(req: ConfigAssistRequest): Promise<ConfigAssistResult>;
+  syncPluginSnapshot(snapshot: PluginManagerSnapshot): Promise<void>;
+  onPluginSnapshot(cb: (snapshot: PluginManagerSnapshot) => void): () => void;
+  sendPluginCommand(command: PluginIpcCommand): Promise<void>;
+  onPluginCommand(cb: (command: PluginIpcCommand) => void): () => void;
   getDesktopWorkArea(): Promise<DesktopWorkArea>;
   getPetWindowRects(): Promise<CrowdWindowRect[]>;
   spawnBuddyWindow(
@@ -108,6 +247,8 @@ export interface DesktopBridge {
     petId?: string,
   ): Promise<void>;
   closeSettingsWindow(): Promise<void>;
+  minimizeSettingsWindow(): Promise<void>;
+  toggleMaximizeSettingsWindow(): Promise<boolean>;
   syncSettings(next: DeskSettings, source: "main" | "settings"): Promise<void>;
   sendPetCommand(command: PetRemoteCommand, target?: string): Promise<void>;
   publishTelemetry(kpm: number, sessionKeyCount: number, mode: string): void;
@@ -221,6 +362,9 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       onSettingsHidden(cb) {
         return makeTauriListener<void>(listen, "settings-hidden", () => cb());
       },
+      onSettingsMaximized(cb) {
+        return makeTauriListener<boolean>(listen, "settings-maximized", cb);
+      },
       async getAppMeta() {
         return invoke<AppMetaInfo>("get_app_meta");
       },
@@ -243,7 +387,7 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
                 body: update.body ?? undefined,
                 releaseUrl,
                 downloadUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
-                websiteUrl: OFFICIAL_DOWNLOAD_PAGE_URL,
+                websiteUrl: OFFICIAL_WEBSITE_URL,
                 async install(onProgress) {
                   let total = 0;
                   let downloaded = 0;
@@ -270,21 +414,57 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
           } catch (err) {
             fallbackReason =
               err instanceof Error
-                ? `自动更新通道暂不可用，已切换为官网手动下载（${err.message}）`
-                : "自动更新通道暂不可用，已切换为官网手动下载";
+                ? `自动热更新通道暂不可用，已切换为官方安装包下载（${err.message}）`
+                : "自动热更新通道暂不可用，已切换为官方安装包下载";
           }
-        } else {
-          fallbackReason = "当前版本暂不支持应用内自动安装，请前往官网手动下载最新版";
         }
 
         const nativeFetch = (url: string) =>
           invoke<string>("fetch_update_json", { url });
-        const manual = await fetchLatestUpdateChinaFirst(meta, nativeFetch);
-        if (!manual) return null;
+        const candidate = await fetchLatestUpdateChinaFirst(meta, nativeFetch);
+        if (!candidate) return null;
+
+        if (candidate.installerUrl && candidate.assetName) {
+          const installerUrl = candidate.installerUrl;
+          const fileName = candidate.assetName;
+          const expectedSize = candidate.assetSizeBytes ?? null;
+          const expectedSha256 = candidate.assetSha256 ?? null;
+          return {
+            ...candidate,
+            mode: "installer",
+            fallbackReason:
+              fallbackReason && meta.updaterConfigured ? fallbackReason : undefined,
+            async install(onProgress) {
+              const unlisten = await listen<{
+                percent: number;
+                stage?: UpdateDownloadStage;
+              }>("deskpet-update-download-progress", (event) => {
+                onProgress?.(event.payload.percent, event.payload.stage);
+              });
+              try {
+                return await invoke<InstallerDownloadResult>(
+                  "download_and_open_installer",
+                  {
+                    req: {
+                      url: installerUrl,
+                      fileName,
+                      expectedSize,
+                      expectedSha256,
+                    },
+                  },
+                );
+              } finally {
+                unlisten();
+              }
+            },
+          };
+        }
+
         return {
-          ...manual,
+          ...candidate,
           mode: "manual",
-          fallbackReason,
+          fallbackReason:
+            fallbackReason ?? "请前往官网下载页选择对应系统的最新安装包",
         };
       },
       async openExternalUrl(url) {
@@ -313,6 +493,135 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       },
       async setWindowScale(scale) {
         await invoke("set_window_scale", { scale });
+      },
+      async setMainOverlayInsets(extraLeft, extraRight, extraTop) {
+        await invoke("set_main_overlay_insets", {
+          extraLeft,
+          extraRight,
+          extraTop,
+        });
+      },
+      async getGatewayInfo() {
+        return invoke<GatewayInfo>("get_gateway_info");
+      },
+      async syncGatewayRegistry(routes, mcpTools) {
+        return invoke<GatewayInfo>("sync_gateway_registry", {
+          routes,
+          mcpTools,
+        });
+      },
+      onGatewayHttpRequest(cb) {
+        return makeTauriListener<GatewayHttpRequest>(
+          listen,
+          "plugin-gateway-http",
+          cb,
+        );
+      },
+      async respondGatewayHttp(requestId, response) {
+        await invoke("respond_gateway_http", { requestId, response });
+      },
+      onGatewayMcpCall(cb) {
+        return makeTauriListener<GatewayMcpCallRequest>(
+          listen,
+          "plugin-gateway-mcp",
+          cb,
+        );
+      },
+      async respondGatewayMcp(requestId, response) {
+        await invoke("respond_gateway_mcp", { requestId, response });
+      },
+      onStudioImport(cb) {
+        return makeTauriListener<StudioImportRequest>(
+          listen,
+          "studio-import-creature",
+          cb,
+        );
+      },
+      async respondStudioImport(requestId, response) {
+        if (!requestId) return;
+        await invoke("respond_studio_import", { requestId, response });
+      },
+      async takePendingStudioImports() {
+        return invoke<StudioImportRequest[]>("take_pending_studio_imports");
+      },
+      onStudioEquip(cb) {
+        return makeTauriListener<StudioEquipRequest>(
+          listen,
+          "studio-equip-resource",
+          cb,
+        );
+      },
+      async respondStudioEquip(requestId, response) {
+        if (!requestId) return;
+        await invoke("respond_studio_equip", { requestId, response });
+      },
+      onVaultSync(cb) {
+        return makeTauriListener<VaultSyncRequest>(
+          listen,
+          "vault-sync-items",
+          cb,
+        );
+      },
+      async respondVaultSync(requestId, response) {
+        if (!requestId) return;
+        await invoke("respond_vault_sync", { requestId, response });
+      },
+      async listExternalPlugins() {
+        return invoke<{
+          pluginsDir: string | null;
+          records: ExternalPluginRecord[];
+        }>("list_external_plugins");
+      },
+      async installExternalPlugin(manifestJson, entryCode) {
+        return invoke<{ id: string; dirPath: string }>(
+          "install_external_plugin",
+          { manifestJson, entryCode },
+        );
+      },
+      async removeExternalPlugin(pluginId) {
+        await invoke("remove_external_plugin", { pluginId });
+      },
+      async openPluginsDir() {
+        await invoke("open_plugins_dir");
+      },
+      async applyConfigAssist(req) {
+        return invoke<ConfigAssistResult>("apply_config_assist", { req });
+      },
+      async syncPluginSnapshot(snapshot) {
+        await invoke("sync_plugin_snapshot", {
+          payload: JSON.stringify(snapshot),
+        });
+      },
+      onPluginSnapshot(cb) {
+        return makeTauriListener<string>(
+          listen,
+          "deskpet-plugin-snapshot",
+          (raw) => {
+            try {
+              cb(JSON.parse(raw) as PluginManagerSnapshot);
+            } catch {
+              // Ignore malformed plugin snapshot
+            }
+          },
+        );
+      },
+      async sendPluginCommand(command) {
+        await invoke("send_plugin_command", {
+          payload: JSON.stringify(command),
+        });
+      },
+      onPluginCommand(cb) {
+        return makeTauriListener<string>(
+          listen,
+          "deskpet-plugin-command",
+          (raw) => {
+            try {
+              cb(JSON.parse(raw) as PluginIpcCommand);
+            } catch {
+              // Ignore malformed plugin command
+            }
+          },
+        );
       },
       async getDesktopWorkArea() {
         return invoke<DesktopWorkArea>("get_desktop_work_area");
@@ -359,6 +668,12 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       },
       async closeSettingsWindow() {
         await invoke("close_settings_window");
+      },
+      async minimizeSettingsWindow() {
+        await invoke("minimize_settings_window");
+      },
+      async toggleMaximizeSettingsWindow() {
+        return invoke<boolean>("toggle_maximize_settings_window");
       },
       async syncSettings(next, source) {
         await invoke("sync_settings", {
@@ -495,9 +810,12 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
     onSettingsHidden() {
       return () => {};
     },
+    onSettingsMaximized() {
+      return () => {};
+    },
     async getAppMeta() {
       return {
-        version: "0.2.0",
+        version: "0.3.0",
         updaterConfigured: false,
         platform: "web",
         arch: "web",
@@ -505,7 +823,7 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
     },
     async checkForUpdate(providedMeta) {
       const meta = providedMeta ?? {
-        version: "0.2.0",
+        version: "0.3.0",
         updaterConfigured: false,
         platform: "web" as const,
         arch: "web",
@@ -550,6 +868,108 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
     },
     async setClickThrough() {},
     async setWindowScale() {},
+    async setMainOverlayInsets() {},
+    async getGatewayInfo() {
+      return {
+        running: false,
+        host: "127.0.0.1",
+        port: 27520,
+        baseUrl: "http://127.0.0.1:27520",
+        mcpUrl: "http://127.0.0.1:27520/mcp",
+      };
+    },
+    async syncGatewayRegistry() {
+      return {
+        running: false,
+        host: "127.0.0.1",
+        port: 27520,
+        baseUrl: "http://127.0.0.1:27520",
+        mcpUrl: "http://127.0.0.1:27520/mcp",
+      };
+    },
+    onGatewayHttpRequest() {
+      return () => {};
+    },
+    async respondGatewayHttp() {},
+    onGatewayMcpCall() {
+      return () => {};
+    },
+    async respondGatewayMcp() {},
+    onStudioImport() {
+      return () => {};
+    },
+    async respondStudioImport() {},
+    async takePendingStudioImports() {
+      return [];
+    },
+    onStudioEquip() {
+      return () => {};
+    },
+    async respondStudioEquip() {},
+    onVaultSync() {
+      return () => {};
+    },
+    async respondVaultSync() {},
+    async listExternalPlugins() {
+      try {
+        const raw = localStorage.getItem("mofli.deskpet.web.externalPlugins.v1");
+        const parsed = raw ? (JSON.parse(raw) as ExternalPluginRecord[]) : [];
+        return {
+          pluginsDir: "浏览器本地存储（桌面端映射至应用插件目录）",
+          records: Array.isArray(parsed) ? parsed : [],
+        };
+      } catch {
+        return { pluginsDir: null, records: [] };
+      }
+    },
+    async installExternalPlugin(manifestJson, entryCode) {
+      const parsed = JSON.parse(manifestJson) as { id?: string };
+      const id = String(parsed.id ?? "").trim();
+      if (!id) throw new Error("manifest.id 不能为空");
+      const raw = localStorage.getItem("mofli.deskpet.web.externalPlugins.v1");
+      const list: ExternalPluginRecord[] = raw ? JSON.parse(raw) : [];
+      const next = list.filter((item) => item.id !== id);
+      next.push({
+        id,
+        dirPath: `localStorage://plugins/${id}`,
+        manifestJson,
+        entryCode,
+      });
+      localStorage.setItem(
+        "mofli.deskpet.web.externalPlugins.v1",
+        JSON.stringify(next),
+      );
+      return { id, dirPath: `localStorage://plugins/${id}` };
+    },
+    async removeExternalPlugin(pluginId) {
+      try {
+        const raw = localStorage.getItem("mofli.deskpet.web.externalPlugins.v1");
+        const list: ExternalPluginRecord[] = raw ? JSON.parse(raw) : [];
+        localStorage.setItem(
+          "mofli.deskpet.web.externalPlugins.v1",
+          JSON.stringify(list.filter((item) => item.id !== pluginId)),
+        );
+      } catch {
+        // Ignore
+      }
+    },
+    async openPluginsDir() {},
+    async applyConfigAssist(req) {
+      return {
+        ok: false,
+        installed: false,
+        configPath: "",
+        message: `浏览器预览模式不支持自动修改本地配置文件（${req.target}），请在桌面客户端中使用或复制配置片段手动粘贴。`,
+      };
+    },
+    async syncPluginSnapshot() {},
+    onPluginSnapshot() {
+      return () => {};
+    },
+    async sendPluginCommand() {},
+    onPluginCommand() {
+      return () => {};
+    },
     async getDesktopWorkArea() {
       return {
         x: 0,
@@ -572,6 +992,10 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
     },
     async openSettingsWindow() {},
     async closeSettingsWindow() {},
+    async minimizeSettingsWindow() {},
+    async toggleMaximizeSettingsWindow() {
+      return false;
+    },
     async syncSettings() {},
     async sendPetCommand() {},
     publishTelemetry() {},

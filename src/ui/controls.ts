@@ -1,7 +1,8 @@
-import type { PropStateSpec } from "@mofli/core";
+import { DEFAULT_SURFACE_PARAMS, type PropStateSpec, type SurfaceParams } from "@mofli/core";
 import type { BodyMaterial } from "@mofli/grove/rigs/bloub";
 import {
   ACCESSORY_CATEGORIES,
+  ACCESSORY_COLOR_SWATCHES,
   ALL_ACCESSORIES,
   BASE_SKIN_OPTIONS,
   BODY_COLOR_SWATCHES,
@@ -13,14 +14,27 @@ import {
   MATERIAL_OPTIONS,
   MOFLI_OFFICIAL_PRESETS,
   SHAPE_OPTIONS,
+  SURFACE_GRADIENT_PRESETS,
   applySavedPreset,
+  categoryForMount,
+  clearAccessoriesOnSettings,
   deleteSavedPreset,
+  getAccessoryMeta,
+  getActiveAttachmentColors,
+  getActiveSurfaceStyle,
+  getActiveWearableIds,
+  getImportedInlinePropId,
   getImportedSkinName,
   hasCustomImport,
   labelForPropState,
   matchDeclarativeShapeId,
-  resolveExclusiveAttachments,
+  setAttachmentColorOnSettings,
+  setDeskPropOnSettings,
+  setStyleTraitOnSettings,
+  setSurfaceGradientOnSettings,
+  setSurfaceParamsOnSettings,
   suggestPresetName,
+  toggleAccessoryOnSettings,
   upsertSavedPreset,
   type AccessoryCategoryId,
 } from "../pet/presets.js";
@@ -30,8 +44,19 @@ import {
   getPropThumbnailSvg,
 } from "../pet/thumbnails.js";
 import {
+  listSyncedVaultAccessories,
+  listSyncedVaultProps,
+} from "../pet/vault.js";
+import {
+  OFFICIAL_COMMUNITY_URL,
+  OFFICIAL_STUDIO_URL,
+  OFFICIAL_VAULT_URL,
+} from "../config/hosts.js";
+import {
+  formatAssetSize,
   GITHUB_RELEASES_URL,
   OFFICIAL_DOWNLOAD_PAGE_URL,
+  OFFICIAL_WEBSITE_HOST,
 } from "../bridge/updater.js";
 import type {
   AppMetaInfo,
@@ -40,8 +65,13 @@ import type {
   InputPermissionStatus,
   UpdateState,
 } from "../types.js";
+import type {
+  PluginIpcCommand,
+  PluginManagerSnapshot,
+} from "../plugins/types.js";
+import { PluginCenterPanel } from "./plugin-panel.js";
 
-export type WorkshopTab = "appearance" | "desk" | "prefs";
+export type WorkshopTab = "appearance" | "desk" | "plugins" | "prefs";
 type AppearanceSubTab = "presets" | "style" | "accessories";
 type PresetGroupTab = "cat" | "mofli" | "saved";
 
@@ -54,7 +84,6 @@ export interface CrowdRosterItem {
 
 export interface WorkshopCallbacks {
   onChange(next: DeskSettings): void;
-  onImportJson(text: string): { customAttachmentCount?: number } | void;
   onClearCustom(): void;
   onRequestPermission(): void;
   onOpenSettings(): void;
@@ -72,8 +101,11 @@ export interface WorkshopCallbacks {
   onRemoveBuddy?(petId: string): void;
   onCrowdGreet?(): void;
   onArrangeCrowd?(): void;
+  onPluginCommand?(command: PluginIpcCommand): void;
   onResetPosition(): void;
   onClose(): void;
+  onMinimize?(): void;
+  onToggleMaximize?(): void;
   onStartDrag?(): void;
 }
 
@@ -84,7 +116,6 @@ const ICONS = {
   type: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.4" y="2.6" width="11.2" height="10.8" rx="2.4"/><path d="M5.6 5.8h4.8M8 5.8v4.8"/></svg>`,
   desk: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5h12M3.2 6.5v5.5M12.8 6.5v5.5"/></svg>`,
   eye: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 8s2.3-3.8 6.2-3.8S14.2 8 14.2 8s-2.3 3.8-6.2 3.8S1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.6"/></svg>`,
-  upload: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10.5V3.2M5.2 5.8 8 3l2.8 2.8M2.8 11.2v1.2A1.2 1.2 0 0 0 4 13.6h8a1.2 1.2 0 0 0 1.2-1.2v-1.2"/></svg>`,
   bookmark: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.6h8a1 1 0 0 1 1 1v10.2L8 10.7l-5 3.1V3.6a1 1 0 0 1 1-1Z"/></svg>`,
   heart: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.3S2.6 9.8 2.6 5.9a3 3 0 0 1 5.4-1.8 3 3 0 0 1 5.4 1.8c0 3.9-5.4 7.4-5.4 7.4Z"/></svg>`,
   close: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
@@ -97,6 +128,11 @@ const ICONS = {
   check: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 8.3 6.5 11.4 12.6 5.1"/></svg>`,
   plus: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>`,
   users: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.2"/><path d="M2.2 12.8c.5-2 2-3.1 3.8-3.1s3.3 1.1 3.8 3.1"/><circle cx="11.2" cy="6.6" r="1.7"/><path d="M11.2 9.8c1.4 0 2.5.8 2.9 2.4"/></svg>`,
+  puzzle: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 3.2a1.4 1.4 0 1 1 2.8 0h2.4a1.2 1.2 0 0 1 1.2 1.2v2.4a1.4 1.4 0 1 1 0 2.8v2.4a1.2 1.2 0 0 1-1.2 1.2H4.6a1.2 1.2 0 0 1-1.2-1.2V4.4a1.2 1.2 0 0 1 1.2-1.2h1.6Z"/></svg>`,
+  winMinimize: `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2.2 6h7.6"/></svg>`,
+  winMaximize: `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4"/></svg>`,
+  winRestore: `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3.8" width="6.2" height="6.2" rx="1.2"/><path d="M4 3.8V3a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-.8"/></svg>`,
+  winClose: `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.8 2.8l6.4 6.4M9.2 2.8l-6.4 6.4"/></svg>`,
 } as const;
 
 type IconName = keyof typeof ICONS;
@@ -130,7 +166,7 @@ export class DeskWorkshopUI {
   private closing = false;
   private settings: DeskSettings;
   private permission: InputPermissionStatus | null = null;
-  private appMeta: AppMetaInfo = { version: "0.2.0", updaterConfigured: false };
+  private appMeta: AppMetaInfo = { version: "0.3.0", updaterConfigured: false };
   private updateState: UpdateState = { kind: "idle" };
   private callbacks: WorkshopCallbacks;
 
@@ -139,7 +175,6 @@ export class DeskWorkshopUI {
   private permBox!: HTMLDivElement;
   private updateBox!: HTMLDivElement;
   private statusToast!: HTMLDivElement;
-  private fileInput!: HTMLInputElement;
   private colorInput!: HTMLInputElement;
   private tabButtons = new Map<WorkshopTab, HTMLButtonElement>();
   private tabPanels = new Map<WorkshopTab, HTMLDivElement>();
@@ -150,7 +185,17 @@ export class DeskWorkshopUI {
   private saveBarEl!: HTMLDivElement;
   private saveNameInput!: HTMLInputElement;
   private accCatBtns = new Map<AccessoryCategoryId, HTMLButtonElement>();
+  private accTintBar!: HTMLDivElement;
   private accGridHost!: HTMLDivElement;
+  private gradCustomRow!: HTMLDivElement;
+  private gradStartInput!: HTMLInputElement;
+  private gradEndInput!: HTMLInputElement;
+  private gradKindBtn!: HTMLButtonElement;
+  private resetSurfParamsBtn!: HTMLButtonElement;
+  private surfSliders = new Map<
+    keyof Pick<SurfaceParams, "fluff" | "sheen" | "shading" | "outlineWidth">,
+    { input: HTMLInputElement; valueEl: HTMLSpanElement }
+  >();
   private accTabBadge!: HTMLSpanElement;
   private accCountBadge!: HTMLSpanElement;
   private clearAccBtn!: HTMLButtonElement;
@@ -174,6 +219,10 @@ export class DeskWorkshopUI {
   private crowdGroupActions!: HTMLDivElement;
   private crowdRoster: CrowdRosterItem[] = [];
   private activePetId = "main";
+  private pluginPanel: PluginCenterPanel | null = null;
+  private latestPluginSnapshot: PluginManagerSnapshot | null = null;
+  private winMaximizeBtn: HTMLButtonElement | null = null;
+  private isMaximized = false;
   private toastTimer: number | null = null;
 
   constructor(
@@ -197,7 +246,9 @@ export class DeskWorkshopUI {
     }
 
     this.root = document.createElement("div");
-    this.root.className = `workshop-backdrop mode-${mode}${IS_MAC && mode === "window" ? " mac-overlay" : ""}`;
+    const chromeClass =
+      mode === "window" ? (IS_MAC ? " mac-overlay" : " win-frameless") : "";
+    this.root.className = `workshop-backdrop mode-${mode}${chromeClass}`;
     if (mode === "modal") {
       this.root.hidden = true;
       this.root.addEventListener("mousedown", (e) => {
@@ -217,44 +268,23 @@ export class DeskWorkshopUI {
     this.statusToast.className = "workshop-toast";
     this.statusToast.hidden = true;
 
-    this.fileInput = document.createElement("input");
-    this.fileInput.type = "file";
-    this.fileInput.accept = "application/json,.json";
-    this.fileInput.hidden = true;
-    this.fileInput.addEventListener("change", async () => {
-      const file = this.fileInput.files?.[0];
-      if (!file) return;
-      try {
-        const text = await file.text();
-        const res = this.callbacks.onImportJson(text);
-        const extra =
-          res && res.customAttachmentCount
-            ? `（含 ${res.customAttachmentCount} 件自定义配件）`
-            : "";
-        this.showToast(`已导入：${file.name}${extra}`);
-      } catch (err) {
-        this.showToast(
-          `导入失败：${err instanceof Error ? err.message : "无效配置"}`,
-        );
-      } finally {
-        this.fileInput.value = "";
-      }
-    });
-
     this.colorInput = document.createElement("input");
     this.colorInput.type = "color";
     this.colorInput.hidden = true;
     this.colorInput.addEventListener("input", () => {
-      this.emit({
-        ...this.settings,
-        presetId: "custom",
-        customConfig: null,
-        customBundle: null,
-        bodyColor: this.colorInput.value,
-      });
+      this.emit(
+        setStyleTraitOnSettings(this.settings, {
+          bodyColor: this.colorInput.value,
+        }),
+      );
     });
 
     window.addEventListener("keydown", (e) => {
+      if (this.mode === "window" && (IS_MAC ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        this.requestClose();
+        return;
+      }
       if (e.key !== "Escape") return;
       if (this.mode === "modal" && this.root.hidden) return;
       if (this.saveBarOpen) {
@@ -266,12 +296,7 @@ export class DeskWorkshopUI {
     });
 
     this.buildLayout();
-    this.root.append(
-      this.card,
-      this.statusToast,
-      this.fileInput,
-      this.colorInput,
-    );
+    this.root.append(this.card, this.statusToast, this.colorInput);
     parent.append(this.root);
 
     if (mode === "window") {
@@ -303,17 +328,33 @@ export class DeskWorkshopUI {
 
   requestClose() {
     if (this.closing) return;
-    this.closing = true;
     this.setSaveBarOpen(false);
+    if (this.mode === "window") {
+      this.callbacks.onClose();
+      return;
+    }
+    this.closing = true;
     this.root.classList.add("is-closing");
     window.setTimeout(() => {
       this.closing = false;
       this.root.classList.remove("is-closing");
-      if (this.mode === "modal") {
-        this.root.hidden = true;
-      }
+      this.root.hidden = true;
       this.callbacks.onClose();
     }, 165);
+  }
+
+  setMaximized(maximized: boolean) {
+    this.isMaximized = maximized;
+    this.root.classList.toggle("is-maximized", maximized);
+    if (this.winMaximizeBtn) {
+      this.winMaximizeBtn.innerHTML = "";
+      this.winMaximizeBtn.append(
+        makeIcon(maximized ? "winRestore" : "winMaximize"),
+      );
+      const label = maximized ? "还原窗口" : "最大化";
+      this.winMaximizeBtn.setAttribute("aria-label", label);
+      this.winMaximizeBtn.title = label;
+    }
   }
 
   setTab(tab: WorkshopTab) {
@@ -403,6 +444,12 @@ export class DeskWorkshopUI {
     this.syncState();
   }
 
+  refreshVaultCatalog() {
+    this.renderPresetGrid();
+    this.renderAccessoryGrid();
+    this.renderPropGrid();
+  }
+
   setPermission(status: InputPermissionStatus) {
     const prev = this.permission;
     if (
@@ -438,6 +485,11 @@ export class DeskWorkshopUI {
     if (this.autostartInput) {
       this.autostartInput.checked = enabled;
     }
+  }
+
+  setPluginSnapshot(snapshot: PluginManagerSnapshot) {
+    this.latestPluginSnapshot = snapshot;
+    this.pluginPanel?.setSnapshot(snapshot);
   }
 
   setPropStates(specs: readonly PropStateSpec[], activeStateId = "idle") {
@@ -542,7 +594,17 @@ export class DeskWorkshopUI {
     el.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest("button, input, a, label")) return;
+      if (
+        target?.closest(
+          "button, input, a, label, .segmented-tabs, .win-window-controls",
+        )
+      ) {
+        return;
+      }
+      if (e.detail >= 2) {
+        this.callbacks.onToggleMaximize?.();
+        return;
+      }
       this.callbacks.onStartDrag?.();
     });
   }
@@ -640,7 +702,42 @@ export class DeskWorkshopUI {
     // Live interactive showcase stage frame
     const stageCard = document.createElement("div");
     stageCard.className = "studio-stage-card";
-    stageCard.append(this.previewStageMount);
+
+    const stageOverlay = document.createElement("div");
+    stageOverlay.className = "stage-overlay-bar";
+
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "stage-chip-btn";
+    clearBtn.dataset.clearCustom = "true";
+    clearBtn.title = "恢复默认形象";
+    clearBtn.append(makeIcon("reset"), document.createTextNode("恢复默认"));
+    clearBtn.addEventListener("click", () => {
+      this.callbacks.onClearCustom();
+      this.showToast("已恢复默认形象");
+    });
+
+    const stageQuickGroup = document.createElement("div");
+    stageQuickGroup.className = "stage-quick-group";
+
+    const petBtn = document.createElement("button");
+    petBtn.type = "button";
+    petBtn.className = "stage-chip-btn";
+    petBtn.title = "摸摸头";
+    petBtn.append(makeIcon("heart"), document.createTextNode("摸头"));
+    petBtn.addEventListener("click", () => this.callbacks.onPetDemo());
+
+    const showBtn = document.createElement("button");
+    showBtn.type = "button";
+    showBtn.className = "stage-chip-btn";
+    showBtn.title = "小表演";
+    showBtn.append(makeIcon("sparkles"), document.createTextNode("表演"));
+    showBtn.addEventListener("click", () => this.callbacks.onPlayShow());
+
+    stageQuickGroup.append(petBtn, showBtn);
+    stageOverlay.append(clearBtn, stageQuickGroup);
+
+    stageCard.append(stageOverlay, this.previewStageMount);
 
     this.outfitSummary = document.createElement("div");
     this.outfitSummary.className = "outfit-summary-pill";
@@ -698,49 +795,43 @@ export class DeskWorkshopUI {
       this.setSaveBarOpen(!this.saveBarOpen);
     });
 
-    const secondaryRow = document.createElement("div");
-    secondaryRow.className = "rail-secondary-row";
+    const webDock = document.createElement("div");
+    webDock.className = "rail-web-dock";
 
-    const petBtn = document.createElement("button");
-    petBtn.type = "button";
-    petBtn.className = "action-btn subtle";
-    petBtn.append(makeIcon("heart"), document.createTextNode("摸摸头"));
-    petBtn.addEventListener("click", () => this.callbacks.onPetDemo());
+    const webLinks: { icon: IconName; label: string; title: string; url: string }[] = [
+      {
+        icon: "sparkles",
+        label: "AI 捏宠",
+        title: "前往官网 AI 捏宠工坊",
+        url: OFFICIAL_STUDIO_URL,
+      },
+      {
+        icon: "users",
+        label: "社区",
+        title: "前往官网创作者社区",
+        url: OFFICIAL_COMMUNITY_URL,
+      },
+      {
+        icon: "bookmark",
+        label: "仓库",
+        title: "查看我的云端仓库",
+        url: OFFICIAL_VAULT_URL,
+      },
+    ];
 
-    const showBtn = document.createElement("button");
-    showBtn.type = "button";
-    showBtn.className = "action-btn subtle";
-    showBtn.append(makeIcon("sparkles"), document.createTextNode("小表演"));
-    showBtn.addEventListener("click", () => this.callbacks.onPlayShow());
+    for (const item of webLinks) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "rail-web-btn";
+      btn.title = item.title;
+      btn.append(makeIcon(item.icon), document.createTextNode(item.label));
+      btn.addEventListener("click", () =>
+        this.callbacks.onOpenDownloadPage(item.url),
+      );
+      webDock.append(btn);
+    }
 
-    secondaryRow.append(petBtn, showBtn);
-
-    const importBtn = document.createElement("button");
-    importBtn.type = "button";
-    importBtn.className = "action-btn subtle full-width";
-    importBtn.append(
-      makeIcon("upload"),
-      document.createTextNode("导入 Studio / 分享包 JSON"),
-    );
-    importBtn.addEventListener("click", () => this.fileInput.click());
-
-    const clearBtn = document.createElement("button");
-    clearBtn.type = "button";
-    clearBtn.className = "action-btn subtle full-width";
-    clearBtn.dataset.clearCustom = "true";
-    clearBtn.textContent = "恢复默认形象";
-    clearBtn.addEventListener("click", () => {
-      this.callbacks.onClearCustom();
-      this.showToast("已恢复默认形象");
-    });
-
-    railActions.append(
-      savePresetBtn,
-      this.saveBarEl,
-      secondaryRow,
-      importBtn,
-      clearBtn,
-    );
+    railActions.append(savePresetBtn, this.saveBarEl, webDock);
 
     sidebar.append(
       dragHeader,
@@ -764,6 +855,7 @@ export class DeskWorkshopUI {
     const tabs: { id: WorkshopTab; icon: IconName; label: string }[] = [
       { id: "appearance", icon: "palette", label: "外观工坊" },
       { id: "desk", icon: "keyboard", label: "桌搭道具" },
+      { id: "plugins", icon: "puzzle", label: "插件中心" },
       { id: "prefs", icon: "sliders", label: "偏好与更新" },
     ];
     for (const t of tabs) {
@@ -778,27 +870,68 @@ export class DeskWorkshopUI {
       tabBar.append(btn);
     }
 
-    const doneBtn = document.createElement("button");
-    doneBtn.type = "button";
-    doneBtn.className = "done-close-btn";
-    doneBtn.setAttribute("aria-label", "关闭工坊");
-    doneBtn.append(makeIcon("close"));
-    doneBtn.addEventListener("click", () => this.requestClose());
+    this.winMaximizeBtn = null;
+    if (this.mode === "modal") {
+      const doneBtn = document.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "done-close-btn";
+      doneBtn.setAttribute("aria-label", "关闭工坊");
+      doneBtn.title = "关闭工坊";
+      doneBtn.append(makeIcon("close"));
+      doneBtn.addEventListener("click", () => this.requestClose());
+      topBar.append(tabBar, doneBtn);
+    } else if (IS_MAC) {
+      // macOS uses native Overlay traffic lights on the left rail; omit redundant right close button.
+      topBar.append(tabBar);
+    } else {
+      // Windows & Linux frameless window: compact, warm-styled native-equivalent window controls on top-right.
+      const winControls = document.createElement("div");
+      winControls.className = "win-window-controls";
 
-    topBar.append(tabBar, doneBtn);
+      const minBtn = document.createElement("button");
+      minBtn.type = "button";
+      minBtn.className = "win-ctrl-btn";
+      minBtn.setAttribute("aria-label", "最小化");
+      minBtn.title = "最小化";
+      minBtn.append(makeIcon("winMinimize"));
+      minBtn.addEventListener("click", () => this.callbacks.onMinimize?.());
+
+      const maxBtn = document.createElement("button");
+      maxBtn.type = "button";
+      maxBtn.className = "win-ctrl-btn";
+      const maxLabel = this.isMaximized ? "还原窗口" : "最大化";
+      maxBtn.setAttribute("aria-label", maxLabel);
+      maxBtn.title = maxLabel;
+      maxBtn.append(makeIcon(this.isMaximized ? "winRestore" : "winMaximize"));
+      maxBtn.addEventListener("click", () => this.callbacks.onToggleMaximize?.());
+      this.winMaximizeBtn = maxBtn;
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "win-ctrl-btn win-ctrl-close";
+      closeBtn.setAttribute("aria-label", "关闭工坊");
+      closeBtn.title = "关闭工坊";
+      closeBtn.append(makeIcon("winClose"));
+      closeBtn.addEventListener("click", () => this.requestClose());
+
+      winControls.append(minBtn, maxBtn, closeBtn);
+      topBar.append(tabBar, winControls);
+    }
 
     const content = document.createElement("div");
     content.className = "workshop-content";
 
     const appearancePanel = this.buildAppearanceTab();
     const deskPanel = this.buildDeskTab();
+    const pluginsPanel = this.buildPluginsTab();
     const prefsPanel = this.buildPrefsTab();
 
     this.tabPanels.set("appearance", appearancePanel);
     this.tabPanels.set("desk", deskPanel);
+    this.tabPanels.set("plugins", pluginsPanel);
     this.tabPanels.set("prefs", prefsPanel);
 
-    content.append(appearancePanel, deskPanel, prefsPanel);
+    content.append(appearancePanel, deskPanel, pluginsPanel, prefsPanel);
     mainPane.append(topBar, content);
 
     this.card.append(sidebar, mainPane);
@@ -807,6 +940,48 @@ export class DeskWorkshopUI {
     this.syncState();
     this.renderPermissionBox();
     this.renderUpdateBox();
+  }
+
+  private buildPluginsTab(): HTMLDivElement {
+    const panel = document.createElement("div");
+    panel.className = "tab-panel";
+    this.pluginPanel = new PluginCenterPanel(panel, {
+      onToggleEnabled: (pluginId, enabled) => {
+        this.callbacks.onPluginCommand?.({
+          type: "set-enabled",
+          pluginId,
+          enabled,
+        });
+      },
+      onUpdateConfig: (pluginId, patch) => {
+        this.callbacks.onPluginCommand?.({
+          type: "update-config",
+          pluginId,
+          patch,
+        });
+      },
+      onInvokeAction: (pluginId, actionId, payload) => {
+        this.callbacks.onPluginCommand?.({
+          type: "invoke-action",
+          pluginId,
+          actionId,
+          payload,
+        });
+      },
+      onRemoveExternal: (pluginId) => {
+        this.callbacks.onPluginCommand?.({ type: "remove-external", pluginId });
+      },
+      onOpenCommunityPlugins: () => {
+        this.callbacks.onOpenDownloadPage(`${OFFICIAL_COMMUNITY_URL}?kind=plugin`);
+      },
+      onShowToast: (message) => {
+        this.showToast(message);
+      },
+    });
+    if (this.latestPluginSnapshot) {
+      this.pluginPanel.setSnapshot(this.latestPluginSnapshot);
+    }
+    return panel;
   }
 
   private buildAppearanceTab(): HTMLDivElement {
@@ -839,6 +1014,15 @@ export class DeskWorkshopUI {
       this.subTabBtns.set(s.id, btn);
       subNav.append(btn);
     }
+    const moreOnWebBtn = document.createElement("button");
+    moreOnWebBtn.type = "button";
+    moreOnWebBtn.className = "mini-link-btn subnav-web-link";
+    moreOnWebBtn.textContent = "去官网看更多 ↗";
+    moreOnWebBtn.addEventListener("click", () => {
+      const kind = this.activeSubTab === "accessories" ? "accessory" : "pet";
+      this.callbacks.onOpenDownloadPage(`${OFFICIAL_COMMUNITY_URL}?kind=${kind}`);
+    });
+    subNav.append(moreOnWebBtn);
     panel.append(subNav);
 
     // --- Sub-view 1: Presets Library (毛绒猫 / Mofli全套 / 我的预设) ---
@@ -890,17 +1074,26 @@ export class DeskWorkshopUI {
       btn.dataset.eyeStyle = opt.id;
       btn.textContent = opt.label;
       btn.addEventListener("click", () => {
-        this.emit({
-          ...this.settings,
-          presetId: "custom",
-          customConfig: null,
-          customBundle: null,
-          eyeStyle: opt.id,
-        });
+        this.emit(
+          setStyleTraitOnSettings(this.settings, { eyeStyle: opt.id }),
+        );
       });
       eyeToggle.append(btn);
     }
-    skinHead.append(eyeToggle);
+    const eyeShortcutBtn = document.createElement("button");
+    eyeShortcutBtn.type = "button";
+    eyeShortcutBtn.className = "mini-link-btn";
+    eyeShortcutBtn.textContent = "自定义眼眸 →";
+    eyeShortcutBtn.title = "前往饰品栏选择 6 款 Mofli 0.6 自定义眼眸";
+    eyeShortcutBtn.addEventListener("click", () => {
+      this.setSubTab("accessories");
+      this.setAccCategory("custom-eyes");
+    });
+
+    const skinHeadRight = document.createElement("div");
+    skinHeadRight.className = "head-right-group";
+    skinHeadRight.append(eyeToggle, eyeShortcutBtn);
+    skinHead.append(skinHeadRight);
     formCard.append(skinHead);
 
     const skinBar = document.createElement("div");
@@ -960,7 +1153,7 @@ export class DeskWorkshopUI {
 
     const declLabel = document.createElement("div");
     declLabel.className = "card-sublabel";
-    declLabel.textContent = "Mofli 0.5 创意轮廓";
+    declLabel.textContent = "创意轮廓";
     formCard.append(declLabel);
 
     const declGrid = document.createElement("div");
@@ -1015,23 +1208,128 @@ export class DeskWorkshopUI {
       btn.setAttribute("aria-label", sw.label);
       btn.style.background = `radial-gradient(circle at 35% 30%, color-mix(in srgb, ${sw.hex} 76%, white), ${sw.hex})`;
       btn.addEventListener("click", () => {
-        this.emit({
-          ...this.settings,
-          presetId: "custom",
-          customConfig: null,
-          customBundle: null,
-          bodyColor: sw.hex,
-        });
+        this.emit(
+          setStyleTraitOnSettings(this.settings, { bodyColor: sw.hex }),
+        );
       });
       swatchRow.append(btn);
     }
     colorCard.append(swatchRow);
+
+    // Mofli 0.6.0 Multi-stop Body Gradient row
+    const gradLabel = document.createElement("div");
+    gradLabel.className = "card-sublabel";
+    gradLabel.textContent = "多色渐变（支持毛绒与全材质）";
+    colorCard.append(gradLabel);
+
+    const gradRow = document.createElement("div");
+    gradRow.className = "gradient-swatch-row";
+
+    const solidResetBtn = document.createElement("button");
+    solidResetBtn.type = "button";
+    solidResetBtn.className = "grad-reset-pill";
+    solidResetBtn.dataset.gradPreset = "none";
+    solidResetBtn.textContent = "纯色";
+    solidResetBtn.addEventListener("click", () => {
+      this.emit(setSurfaceGradientOnSettings(this.settings, null));
+    });
+    gradRow.append(solidResetBtn);
+
+    for (const preset of SURFACE_GRADIENT_PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "color-dot grad-dot";
+      btn.dataset.gradPreset = preset.id;
+      btn.title = preset.label;
+      btn.setAttribute("aria-label", preset.label);
+      btn.style.background = preset.previewCss;
+      btn.addEventListener("click", () => {
+        this.emit(setSurfaceGradientOnSettings(this.settings, preset.gradient));
+      });
+      gradRow.append(btn);
+    }
+    colorCard.append(gradRow);
+
+    this.gradCustomRow = document.createElement("div");
+    this.gradCustomRow.className = "grad-custom-row";
+    this.gradCustomRow.hidden = true;
+
+    const gradStartLabel = document.createElement("label");
+    gradStartLabel.className = "grad-color-chip";
+    this.gradStartInput = document.createElement("input");
+    this.gradStartInput.type = "color";
+    this.gradStartInput.addEventListener("input", () => {
+      const cur = getActiveSurfaceStyle(this.settings)?.gradient;
+      if (!cur) return;
+      const nextStops = cur.stops.map((s, idx) =>
+        idx === 0 ? { ...s, color: this.gradStartInput.value } : s,
+      );
+      this.emit(
+        setSurfaceGradientOnSettings(this.settings, {
+          ...cur,
+          stops: nextStops,
+        }),
+      );
+    });
+    gradStartLabel.append(this.gradStartInput, document.createTextNode("起色"));
+
+    const gradEndLabel = document.createElement("label");
+    gradEndLabel.className = "grad-color-chip";
+    this.gradEndInput = document.createElement("input");
+    this.gradEndInput.type = "color";
+    this.gradEndInput.addEventListener("input", () => {
+      const cur = getActiveSurfaceStyle(this.settings)?.gradient;
+      if (!cur) return;
+      const lastIdx = cur.stops.length - 1;
+      const nextStops = cur.stops.map((s, idx) =>
+        idx === lastIdx ? { ...s, color: this.gradEndInput.value } : s,
+      );
+      this.emit(
+        setSurfaceGradientOnSettings(this.settings, {
+          ...cur,
+          stops: nextStops,
+        }),
+      );
+    });
+    gradEndLabel.append(this.gradEndInput, document.createTextNode("终色"));
+
+    this.gradKindBtn = document.createElement("button");
+    this.gradKindBtn.type = "button";
+    this.gradKindBtn.className = "mini-link-btn";
+    this.gradKindBtn.textContent = "线性渐变";
+    this.gradKindBtn.addEventListener("click", () => {
+      const cur = getActiveSurfaceStyle(this.settings)?.gradient;
+      if (!cur) return;
+      const nextKind = cur.kind === "radial" ? "linear" : "radial";
+      this.emit(
+        setSurfaceGradientOnSettings(this.settings, {
+          kind: nextKind,
+          ...(nextKind === "linear"
+            ? { angle: cur.angle ?? 120 }
+            : { center: cur.center ?? { x: 0, y: -0.15 }, radius: cur.radius ?? 1.15 }),
+          stops: cur.stops,
+        }),
+      );
+    });
+
+    this.gradCustomRow.append(gradStartLabel, gradEndLabel, this.gradKindBtn);
+    colorCard.append(this.gradCustomRow);
     styleView.append(colorCard);
 
-    // Card C: All 8 Surface Materials
+    // Card C: All 8 Surface Materials + Mofli 0.6.0 Parametric Sliders
     const matCard = document.createElement("div");
     matCard.className = "group-card padded";
-    matCard.append(this.cardHead("表面材质"));
+    const matHead = this.cardHead("表面材质");
+    this.resetSurfParamsBtn = document.createElement("button");
+    this.resetSurfParamsBtn.type = "button";
+    this.resetSurfParamsBtn.className = "mini-link-btn";
+    this.resetSurfParamsBtn.textContent = "重置质感";
+    this.resetSurfParamsBtn.hidden = true;
+    this.resetSurfParamsBtn.addEventListener("click", () => {
+      this.emit(setSurfaceParamsOnSettings(this.settings, null));
+    });
+    matHead.append(this.resetSurfParamsBtn);
+    matCard.append(matHead);
     const matBar = document.createElement("div");
     matBar.className = "material-bar";
     for (const mat of MATERIAL_OPTIONS) {
@@ -1041,17 +1339,62 @@ export class DeskWorkshopUI {
       btn.dataset.material = mat.id;
       btn.textContent = mat.label;
       btn.addEventListener("click", () => {
-        this.emit({
-          ...this.settings,
-          presetId: "custom",
-          customConfig: null,
-          customBundle: null,
-          material: mat.id as BodyMaterial,
-        });
+        this.emit(
+          setStyleTraitOnSettings(this.settings, {
+            material: mat.id as BodyMaterial,
+          }),
+        );
       });
       matBar.append(btn);
     }
     matCard.append(matBar);
+
+    const surfSliderGrid = document.createElement("div");
+    surfSliderGrid.className = "surface-param-grid";
+    this.surfSliders.clear();
+    const surfDefs: Array<{
+      key: "fluff" | "sheen" | "shading" | "outlineWidth";
+      label: string;
+      min: number;
+      max: number;
+      step: number;
+      fmt: (v: number) => string;
+    }> = [
+      { key: "fluff", label: "毛绒蓬松", min: 0, max: 2, step: 0.1, fmt: (v) => `${Math.round(v * 100)}%` },
+      { key: "sheen", label: "柔光光泽", min: 0, max: 2, step: 0.1, fmt: (v) => `${Math.round(v * 100)}%` },
+      { key: "shading", label: "立体阴影", min: 0, max: 2, step: 0.1, fmt: (v) => `${Math.round(v * 100)}%` },
+      { key: "outlineWidth", label: "轮廓描边", min: 0, max: 4.5, step: 0.5, fmt: (v) => (v <= 0.05 ? "无" : `${v.toFixed(1)}px`) },
+    ];
+    for (const def of surfDefs) {
+      const wrap = document.createElement("div");
+      wrap.className = "surface-param-item";
+      const top = document.createElement("div");
+      top.className = "range-head";
+      const lbl = document.createElement("span");
+      lbl.className = "range-label";
+      lbl.textContent = def.label;
+      const valEl = document.createElement("span");
+      valEl.className = "range-val";
+      valEl.textContent = def.fmt(DEFAULT_SURFACE_PARAMS[def.key]);
+      top.append(lbl, valEl);
+
+      const input = document.createElement("input");
+      input.type = "range";
+      input.className = "craft-range";
+      input.min = String(def.min);
+      input.max = String(def.max);
+      input.step = String(def.step);
+      input.value = String(DEFAULT_SURFACE_PARAMS[def.key]);
+      input.addEventListener("input", () => {
+        const num = Number(input.value);
+        valEl.textContent = def.fmt(num);
+        this.emit(setSurfaceParamsOnSettings(this.settings, { [def.key]: num }));
+      });
+      wrap.append(top, input);
+      surfSliderGrid.append(wrap);
+      this.surfSliders.set(def.key, { input, valueEl: valEl });
+    }
+    matCard.append(surfSliderGrid);
     styleView.append(matCard);
 
     // --- Sub-view 3: All 46 Accessories ---
@@ -1082,19 +1425,17 @@ export class DeskWorkshopUI {
     this.clearAccBtn.className = "mini-link-btn";
     this.clearAccBtn.textContent = "清空";
     this.clearAccBtn.addEventListener("click", () => {
-      this.emit({
-        ...this.settings,
-        presetId: "custom",
-        customConfig: null,
-        customBundle: null,
-        attachments: [],
-        attachmentParams: {},
-      });
+      this.emit(clearAccessoriesOnSettings(this.settings));
     });
     accRight.append(this.accCountBadge, this.clearAccBtn);
 
     accTop.append(accCatBar, accRight);
     accView.append(accTop);
+
+    this.accTintBar = document.createElement("div");
+    this.accTintBar.className = "acc-tint-bar";
+    this.accTintBar.hidden = true;
+    accView.append(this.accTintBar);
 
     this.accGridHost = document.createElement("div");
     this.accGridHost.className = "acc-grid";
@@ -1132,10 +1473,16 @@ export class DeskWorkshopUI {
       eyeStyle: preset.eyeStyle,
       bodyColor: preset.bodyColor,
       material: preset.material,
+      surfaceStyle: preset.surfaceStyle
+        ? structuredClone(preset.surfaceStyle)
+        : null,
       propId: nextPropId,
       attachments: [...preset.attachments],
       attachmentParams: preset.attachmentParams
         ? structuredClone(preset.attachmentParams)
+        : {},
+      attachmentColors: preset.attachmentColors
+        ? structuredClone(preset.attachmentColors)
         : {},
     });
     if (preset.recommendedPropId) {
@@ -1207,7 +1554,7 @@ export class DeskWorkshopUI {
           MATERIAL_OPTIONS.find((m) => m.id === saved.material)?.label ?? "毛绒";
         sub.textContent =
           saved.customBundle || saved.customConfig
-            ? "自定义 JSON"
+            ? "官网定制形象"
             : `${skinLabel} · ${matLabel} · ${saved.attachments.length}饰品`;
         meta.append(name, sub);
 
@@ -1290,6 +1637,44 @@ export class DeskWorkshopUI {
     if (!this.accGridHost) return;
     this.accGridHost.innerHTML = "";
 
+    const builtinIds = new Set(ALL_ACCESSORIES.map((a) => a.id));
+    const syncedCustomAccs = listSyncedVaultAccessories().filter(
+      (item) => !builtinIds.has(item.id),
+    );
+
+    // Render synced Cloud Vault custom accessories first when viewing "all" or matching mount
+    for (const synced of syncedCustomAccs) {
+      const cat = categoryForMount(synced.mount);
+      if (this.activeAccCategory !== "all" && this.activeAccCategory !== cat) {
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "acc-card";
+      btn.dataset.accId = synced.id;
+      const active = getActiveWearableIds(this.settings).includes(synced.id);
+      btn.classList.toggle("active", active);
+      btn.title = `${synced.title}（云端仓库同步）`;
+
+      const preview = document.createElement("div");
+      preview.className = "acc-card-preview";
+      preview.innerHTML = getAccessoryThumbnailSvg(synced.id);
+
+      const label = document.createElement("span");
+      label.className = "acc-card-label";
+      label.textContent = `☁ ${synced.title}`;
+
+      const check = document.createElement("span");
+      check.className = "acc-card-check";
+      check.append(makeIcon("check"));
+
+      btn.append(preview, label, check);
+      btn.addEventListener("click", () => {
+        this.emit(toggleAccessoryOnSettings(this.settings, synced.id));
+      });
+      this.accGridHost.append(btn);
+    }
+
     const items =
       this.activeAccCategory === "all"
         ? ALL_ACCESSORIES
@@ -1300,9 +1685,7 @@ export class DeskWorkshopUI {
       btn.type = "button";
       btn.className = "acc-card";
       btn.dataset.accId = acc.id;
-      const active =
-        !hasCustomImport(this.settings) &&
-        this.settings.attachments.includes(acc.id);
+      const active = getActiveWearableIds(this.settings).includes(acc.id);
       btn.classList.toggle("active", active);
       btn.title = acc.label;
 
@@ -1320,17 +1703,7 @@ export class DeskWorkshopUI {
 
       btn.append(preview, label, check);
       btn.addEventListener("click", () => {
-        const exists = this.settings.attachments.includes(acc.id);
-        const nextList = exists
-          ? this.settings.attachments.filter((id) => id !== acc.id)
-          : resolveExclusiveAttachments([...this.settings.attachments, acc.id]);
-        this.emit({
-          ...this.settings,
-          presetId: "custom",
-          customConfig: null,
-          customBundle: null,
-          attachments: nextList,
-        });
+        this.emit(toggleAccessoryOnSettings(this.settings, acc.id));
       });
       this.accGridHost.append(btn);
     }
@@ -1500,12 +1873,48 @@ export class DeskWorkshopUI {
   private renderPropGrid() {
     if (!this.propGridHost) return;
     this.propGridHost.innerHTML = "";
+
+    const builtinPropIds = new Set<string>(DESK_PROP_OPTIONS.map((p) => p.id));
+    const syncedCustomProps = listSyncedVaultProps().filter(
+      (item) => !builtinPropIds.has(item.id),
+    );
+    for (const synced of syncedCustomProps) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "acc-card prop-card";
+      btn.dataset.propId = synced.id;
+      const effectivePropId =
+        getImportedInlinePropId(this.settings) ?? this.settings.propId;
+      btn.classList.toggle("active", effectivePropId === synced.id);
+      btn.title = `${synced.title}（云端仓库同步道具）`;
+
+      const preview = document.createElement("div");
+      preview.className = "acc-card-preview prop-card-preview";
+      preview.innerHTML = getPropThumbnailSvg(synced.id, this.settings.deskTheme);
+
+      const label = document.createElement("span");
+      label.className = "acc-card-label";
+      label.textContent = `☁ ${synced.title}`;
+
+      const check = document.createElement("span");
+      check.className = "acc-card-check";
+      check.append(makeIcon("check"));
+
+      btn.append(preview, label, check);
+      btn.addEventListener("click", () => {
+        this.emit(setDeskPropOnSettings(this.settings, synced.id));
+      });
+      this.propGridHost.append(btn);
+    }
+
+    const effectivePropId =
+      getImportedInlinePropId(this.settings) ?? this.settings.propId;
     for (const prop of DESK_PROP_OPTIONS) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "acc-card prop-card";
       btn.dataset.propId = prop.id;
-      btn.classList.toggle("active", this.settings.propId === prop.id);
+      btn.classList.toggle("active", effectivePropId === prop.id);
       btn.title = prop.hint;
 
       const preview = document.createElement("div");
@@ -1522,7 +1931,7 @@ export class DeskWorkshopUI {
 
       btn.append(preview, label, check);
       btn.addEventListener("click", () => {
-        this.emit({ ...this.settings, propId: prop.id });
+        this.emit(setDeskPropOnSettings(this.settings, prop.id));
       });
       this.propGridHost.append(btn);
     }
@@ -1819,10 +2228,17 @@ export class DeskWorkshopUI {
     const imported = hasCustomImport(this.settings);
     const activeDeclId = matchDeclarativeShapeId(this.settings.design);
 
+    const activeWearables = getActiveWearableIds(this.settings);
+    const inlinePropId = getImportedInlinePropId(this.settings);
+    const effectivePropId = inlinePropId ?? this.settings.propId;
+
     if (this.outfitSummary) {
       if (imported) {
-        const name = getImportedSkinName(this.settings) ?? "Studio 形象";
-        this.outfitSummary.textContent = `自定义 · ${name}`;
+        const name = getImportedSkinName(this.settings) ?? "定制形象";
+        this.outfitSummary.textContent =
+          activeWearables.length > 0
+            ? `${name} · ${activeWearables.length}件饰品`
+            : `自定义 · ${name}`;
       } else {
         const declLabel = activeDeclId
           ? DECLARATIVE_SHAPE_OPTIONS.find((d) => d.id === activeDeclId)?.label
@@ -1834,7 +2250,7 @@ export class DeskWorkshopUI {
         const matLabel =
           MATERIAL_OPTIONS.find((m) => m.id === this.settings.material)
             ?.label ?? "毛茸茸";
-        const accN = this.settings.attachments.length;
+        const accN = activeWearables.length;
         this.outfitSummary.textContent = `${skinLabel} · ${matLabel} · ${accN}件饰品`;
       }
     }
@@ -1856,16 +2272,18 @@ export class DeskWorkshopUI {
 
     // Update interactive prop cards & context-sensitive options
     const activePropMeta = DESK_PROP_OPTIONS.find(
-      (p) => p.id === this.settings.propId,
+      (p) => p.id === effectivePropId,
     );
-    if (this.propHintEl && activePropMeta) {
-      this.propHintEl.textContent = activePropMeta.hint;
+    if (this.propHintEl) {
+      this.propHintEl.textContent =
+        activePropMeta?.hint ??
+        (inlinePropId ? "当前使用定制道具 · 点选下方可随时切换" : "当前使用云端同步道具");
     }
     this.card
       .querySelectorAll<HTMLButtonElement>("[data-prop-id]")
       .forEach((btn) => {
         const id = btn.dataset.propId!;
-        btn.classList.toggle("active", id === this.settings.propId);
+        btn.classList.toggle("active", id === effectivePropId);
         if (id === "desk-workstation") {
           const preview = btn.querySelector<HTMLDivElement>(".prop-card-preview");
           if (preview && preview.dataset.theme !== this.settings.deskTheme) {
@@ -1886,7 +2304,7 @@ export class DeskWorkshopUI {
         );
       });
     if (this.propConfigCard) {
-      this.propConfigCard.hidden = this.settings.propId === "none";
+      this.propConfigCard.hidden = !inlinePropId && this.settings.propId === "none";
     }
     if (this.deskThemeBlock) {
       this.deskThemeBlock.hidden =
@@ -1920,7 +2338,7 @@ export class DeskWorkshopUI {
       .forEach((btn) => {
         btn.classList.toggle(
           "active",
-          !imported && btn.dataset.eyeStyle === this.settings.eyeStyle,
+          btn.dataset.eyeStyle === this.settings.eyeStyle,
         );
       });
 
@@ -1946,22 +2364,70 @@ export class DeskWorkshopUI {
         );
       });
 
+    const activeSurf = getActiveSurfaceStyle(this.settings);
+    const activeGrad = activeSurf?.gradient ?? null;
     const activeColor = this.settings.bodyColor.toLowerCase();
     this.card
       .querySelectorAll<HTMLButtonElement>("[data-swatch-hex]")
       .forEach((btn) => {
         btn.classList.toggle(
           "active",
-          !imported && btn.dataset.swatchHex === activeColor,
+          !activeGrad && btn.dataset.swatchHex === activeColor,
         );
       });
+
+    const activeGradSig = activeGrad ? JSON.stringify(activeGrad) : "";
+    this.card
+      .querySelectorAll<HTMLButtonElement>("[data-grad-preset]")
+      .forEach((btn) => {
+        const pid = btn.dataset.gradPreset!;
+        if (pid === "none") {
+          btn.classList.toggle("active", !activeGrad);
+        } else {
+          const preset = SURFACE_GRADIENT_PRESETS.find((p) => p.id === pid);
+          btn.classList.toggle(
+            "active",
+            Boolean(preset && activeGrad && JSON.stringify(preset.gradient) === activeGradSig),
+          );
+        }
+      });
+
+    if (this.gradCustomRow) {
+      this.gradCustomRow.hidden = !activeGrad;
+      if (activeGrad && activeGrad.stops.length >= 2) {
+        this.gradStartInput.value = activeGrad.stops[0]!.color;
+        this.gradEndInput.value = activeGrad.stops[activeGrad.stops.length - 1]!.color;
+        this.gradKindBtn.textContent =
+          activeGrad.kind === "radial" ? "径向渐变 ↻" : "线性渐变 ↻";
+      }
+    }
+
+    const surfParams = activeSurf?.params;
+    const hasCustomParams = Boolean(surfParams && Object.keys(surfParams).length > 0);
+    if (this.resetSurfParamsBtn) {
+      this.resetSurfParamsBtn.hidden = !hasCustomParams;
+    }
+    const fmtSurf: Record<
+      "fluff" | "sheen" | "shading" | "outlineWidth",
+      (v: number) => string
+    > = {
+      fluff: (v) => `${Math.round(v * 100)}%`,
+      sheen: (v) => `${Math.round(v * 100)}%`,
+      shading: (v) => `${Math.round(v * 100)}%`,
+      outlineWidth: (v) => (v <= 0.05 ? "无" : `${v.toFixed(1)}px`),
+    };
+    for (const [key, pair] of this.surfSliders.entries()) {
+      const val = surfParams?.[key] ?? DEFAULT_SURFACE_PARAMS[key];
+      pair.input.value = String(val);
+      pair.valueEl.textContent = fmtSurf[key](val);
+    }
 
     this.card
       .querySelectorAll<HTMLButtonElement>("[data-material]")
       .forEach((btn) => {
         btn.classList.toggle(
           "active",
-          !imported && btn.dataset.material === this.settings.material,
+          btn.dataset.material === this.settings.material,
         );
       });
 
@@ -1969,13 +2435,12 @@ export class DeskWorkshopUI {
       .querySelectorAll<HTMLButtonElement>("[data-acc-id]")
       .forEach((btn) => {
         const id = btn.dataset.accId!;
-        btn.classList.toggle(
-          "active",
-          !imported && this.settings.attachments.includes(id),
-        );
+        btn.classList.toggle("active", activeWearables.includes(id));
       });
 
-    const accCount = imported ? 0 : this.settings.attachments.length;
+    this.renderAccessoryTintBar(activeWearables);
+
+    const accCount = activeWearables.length;
     if (this.accTabBadge) {
       this.accTabBadge.textContent = String(accCount);
       this.accTabBadge.hidden = accCount === 0;
@@ -2033,6 +2498,59 @@ export class DeskWorkshopUI {
     if (clearBtn) {
       clearBtn.hidden = !imported;
     }
+  }
+
+  private renderAccessoryTintBar(activeWearables: readonly string[]) {
+    if (!this.accTintBar) return;
+    // Pick worn tintable accessories (custom eyes first, then defaultColor items like kitsune-tail / flowing-ribbon)
+    const tintables = activeWearables
+      .map((id) => getAccessoryMeta(id))
+      .filter((m): m is NonNullable<typeof m> => Boolean(m?.defaultColor));
+    if (tintables.length === 0) {
+      this.accTintBar.hidden = true;
+      return;
+    }
+    // Prefer custom eye when viewing custom-eyes tab, otherwise first tintable
+    const target =
+      (this.activeAccCategory === "custom-eyes"
+        ? tintables.find((t) => t.mount === "face.eyes")
+        : tintables.find((t) => t.mount === "face.eyes") ?? tintables[0]) ??
+      tintables[0]!;
+    const activeColors = getActiveAttachmentColors(this.settings);
+    const currentColor = (activeColors[target.id] ?? target.defaultColor ?? "").toLowerCase();
+
+    this.accTintBar.hidden = false;
+    this.accTintBar.innerHTML = "";
+
+    const title = document.createElement("span");
+    title.className = "acc-tint-label";
+    title.textContent = `${target.label}配色`;
+
+    const dots = document.createElement("div");
+    dots.className = "acc-tint-dots";
+    for (const sw of ACCESSORY_COLOR_SWATCHES) {
+      const dot = document.createElement("button");
+      dot.type = "button";
+      dot.className = "acc-tint-dot";
+      dot.classList.toggle("active", currentColor === sw.hex.toLowerCase());
+      dot.title = sw.label;
+      dot.style.background = sw.hex;
+      dot.addEventListener("click", () => {
+        this.emit(setAttachmentColorOnSettings(this.settings, target.id, sw.hex));
+      });
+      dots.append(dot);
+    }
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "mini-link-btn";
+    resetBtn.textContent = "默认";
+    resetBtn.hidden = !activeColors[target.id];
+    resetBtn.addEventListener("click", () => {
+      this.emit(setAttachmentColorOnSettings(this.settings, target.id, null));
+    });
+
+    this.accTintBar.append(title, dots, resetBtn);
   }
 
   private renderPermissionBox() {
@@ -2112,18 +2630,23 @@ export class DeskWorkshopUI {
     verLine.className = "update-version-line";
     const ver = document.createElement("span");
     ver.className = "update-version";
-    ver.textContent = `Mofli Deskpet v${this.appMeta.version}`;
+    ver.textContent = `Mofli v${this.appMeta.version}`;
     verLine.append(ver);
 
     if (st.kind === "available") {
       const badge = document.createElement("span");
-      badge.className = `update-pill ${st.mode === "auto" ? "auto" : "manual"}`;
+      badge.className = `update-pill ${st.mode === "manual" ? "manual" : "auto"}`;
       badge.textContent = `新版本 v${st.version}`;
       verLine.append(badge);
     } else if (st.kind === "up-to-date") {
       const badge = document.createElement("span");
       badge.className = "update-pill ok";
       badge.textContent = "已是最新";
+      verLine.append(badge);
+    } else if (st.kind === "downloaded") {
+      const badge = document.createElement("span");
+      badge.className = "update-pill ok";
+      badge.textContent = "安装包已就绪";
       verLine.append(badge);
     }
 
@@ -2135,29 +2658,49 @@ export class DeskWorkshopUI {
     } else if (st.kind === "up-to-date") {
       sub.textContent = this.appMeta.updaterConfigured
         ? "当前已是最新版本（支持自动检测与一键更新）"
-        : "当前已是最新版本（有新版时将提示手动下载）";
+        : "当前已是最新版本（有新版时支持应用内下载安装包）";
     } else if (st.kind === "available") {
       if (st.mode === "auto") {
         sub.textContent = `发现新版本 v${st.version}，支持应用内自动下载并重启安装`;
+      } else if (st.mode === "installer") {
+        sub.textContent =
+          st.fallbackReason ||
+          `发现新版本 v${st.version}，支持应用内直接下载、校验完整性并打开安装包`;
       } else {
         sub.textContent =
           st.fallbackReason ||
-          `发现新版本 v${st.version}（当前版本暂不支持自动安装，请打开页面手动下载）`;
+          `发现新版本 v${st.version}，请前往官网下载最新版安装包`;
       }
     } else if (st.kind === "downloading") {
-      sub.textContent = `正在下载 v${st.version} 更新包 ${st.progress}%...`;
+      if (st.stage === "verifying") {
+        sub.textContent = `正在校验 v${st.version} 安装包完整性...`;
+      } else if (st.stage === "opening") {
+        sub.textContent = `校验通过，正在打开 v${st.version} 安装包...`;
+      } else {
+        sub.textContent = `正在下载 v${st.version} 安装包 ${st.progress}%...`;
+      }
+    } else if (st.kind === "downloaded") {
+      const verifyNote = st.verifiedSha256 ? "（SHA-256 校验通过）" : "";
+      sub.textContent = st.reusedExisting
+        ? `已打开本地 v${st.version} 安装包${verifyNote}，按系统提示完成安装即可`
+        : `已下载并打开 v${st.version} 安装包${verifyNote}，按系统提示完成安装即可`;
     } else if (st.kind === "error") {
       sub.textContent = st.message;
     } else {
       sub.textContent = this.appMeta.updaterConfigured
-        ? "支持自动检测更新与一键安装（失败时自动降级手动下载）"
-        : "支持自动检测新版本，发现新版可一键打开下载页手动更新";
+        ? "支持自动检测更新与一键安装（失败时自动降级官网下载）"
+        : "支持自动检测新版本，发现新版可在应用内直接下载安装包";
     }
 
     info.append(verLine, sub);
     row.append(info);
 
-    if (st.kind === "idle" || st.kind === "up-to-date" || st.kind === "checking") {
+    if (
+      st.kind === "idle" ||
+      st.kind === "up-to-date" ||
+      st.kind === "checking" ||
+      st.kind === "downloaded"
+    ) {
       const checkBtn = document.createElement("button");
       checkBtn.type = "button";
       checkBtn.className = "action-btn subtle compact";
@@ -2180,12 +2723,42 @@ export class DeskWorkshopUI {
       this.updateBox.append(bar);
     }
 
+    // Downloaded installer summary
+    if (st.kind === "downloaded") {
+      const assetHint = document.createElement("div");
+      assetHint.className = "update-asset-hint";
+      assetHint.textContent = `已保存至：${st.filePath}`;
+      this.updateBox.append(assetHint);
+
+      const actions = document.createElement("div");
+      actions.className = "update-actions";
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "action-btn subtle compact";
+      dlBtn.textContent = "打开官网下载页";
+      dlBtn.addEventListener("click", () =>
+        this.callbacks.onOpenDownloadPage(st.downloadUrl),
+      );
+      actions.append(dlBtn);
+      this.updateBox.append(actions);
+    }
+
     // Available release details & action buttons
     if (st.kind === "available") {
-      if (st.assetName && st.mode === "manual") {
+      if (st.assetName && st.mode !== "auto") {
         const assetHint = document.createElement("div");
         assetHint.className = "update-asset-hint";
-        assetHint.textContent = `推荐安装包：${st.assetName}`;
+        const sizeLabel = formatAssetSize(st.assetSizeBytes);
+        const mirrorLabel =
+          st.mode === "installer"
+            ? st.mirrored
+              ? "国内高速镜像"
+              : "官方中转下载"
+            : null;
+        const parts = [`推荐安装包：${st.assetName}`, sizeLabel, mirrorLabel].filter(
+          (p): p is string => Boolean(p),
+        );
+        assetHint.textContent = parts.join(" · ");
         this.updateBox.append(assetHint);
       }
 
@@ -2210,7 +2783,23 @@ export class DeskWorkshopUI {
         const manualBtn = document.createElement("button");
         manualBtn.type = "button";
         manualBtn.className = "action-btn subtle compact";
-        manualBtn.textContent = "官网手动下载";
+        manualBtn.textContent = "前往官网下载";
+        manualBtn.addEventListener("click", () =>
+          this.callbacks.onOpenDownloadPage(st.downloadUrl),
+        );
+        actions.append(installBtn, manualBtn);
+      } else if (st.mode === "installer") {
+        const installBtn = document.createElement("button");
+        installBtn.type = "button";
+        installBtn.className = "action-btn primary compact";
+        installBtn.textContent = "下载并打开安装包";
+        installBtn.addEventListener("click", () =>
+          this.callbacks.onInstallUpdate(),
+        );
+        const manualBtn = document.createElement("button");
+        manualBtn.type = "button";
+        manualBtn.className = "action-btn subtle compact";
+        manualBtn.textContent = "官网下载页";
         manualBtn.addEventListener("click", () =>
           this.callbacks.onOpenDownloadPage(st.downloadUrl),
         );
@@ -2223,14 +2812,7 @@ export class DeskWorkshopUI {
         dlBtn.addEventListener("click", () =>
           this.callbacks.onOpenDownloadPage(st.downloadUrl),
         );
-        const ghBtn = document.createElement("button");
-        ghBtn.type = "button";
-        ghBtn.className = "action-btn subtle compact";
-        ghBtn.textContent = "GitHub 备用";
-        ghBtn.addEventListener("click", () =>
-          this.callbacks.onOpenDownloadPage(st.releaseUrl),
-        );
-        actions.append(dlBtn, ghBtn);
+        actions.append(dlBtn);
       }
 
       const skipBtn = document.createElement("button");
@@ -2261,15 +2843,15 @@ export class DeskWorkshopUI {
       retryBtn.textContent = "重试检查";
       retryBtn.addEventListener("click", () => this.callbacks.onCheckUpdate());
 
-      const ghBtn = document.createElement("button");
-      ghBtn.type = "button";
-      ghBtn.className = "update-link-btn";
-      ghBtn.textContent = "GitHub 发行页";
-      ghBtn.addEventListener("click", () =>
+      const backupBtn = document.createElement("button");
+      backupBtn.type = "button";
+      backupBtn.className = "update-link-btn";
+      backupBtn.textContent = "备用发行页";
+      backupBtn.addEventListener("click", () =>
         this.callbacks.onOpenDownloadPage(GITHUB_RELEASES_URL),
       );
 
-      actions.append(fallbackBtn, retryBtn, ghBtn);
+      actions.append(fallbackBtn, retryBtn, backupBtn);
       this.updateBox.append(actions);
     } else if (st.kind === "idle" || st.kind === "up-to-date") {
       const links = document.createElement("div");
@@ -2278,20 +2860,12 @@ export class DeskWorkshopUI {
       const webBtn = document.createElement("button");
       webBtn.type = "button";
       webBtn.className = "update-link-btn";
-      webBtn.textContent = "官网 mofli.superun.yun";
+      webBtn.textContent = `官网 ${OFFICIAL_WEBSITE_HOST}`;
       webBtn.addEventListener("click", () =>
         this.callbacks.onOpenDownloadPage(OFFICIAL_DOWNLOAD_PAGE_URL),
       );
 
-      const relBtn = document.createElement("button");
-      relBtn.type = "button";
-      relBtn.className = "update-link-btn";
-      relBtn.textContent = "GitHub 备用";
-      relBtn.addEventListener("click", () =>
-        this.callbacks.onOpenDownloadPage(GITHUB_RELEASES_URL),
-      );
-
-      links.append(webBtn, relBtn);
+      links.append(webBtn);
       this.updateBox.append(links);
     }
   }

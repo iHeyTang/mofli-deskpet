@@ -1,6 +1,6 @@
 <div align="center">
   <a href="https://github.com/iHeyTang/mofli-deskpet/releases">
-    <img src="docs/images/hero-banner.png" alt="Mofli Deskpet — Cross-platform interactive desktop pet built on Mofli" width="100%" />
+    <img src="docs/images/hero-banner.png" alt="Mofli — Cross-platform interactive desktop pet" width="100%" />
   </a>
 
   <p>
@@ -16,29 +16,31 @@
       <img src="https://img.shields.io/badge/Download-GitHub%20Releases-37664c?style=flat-square&logo=github" alt="Download on GitHub Releases" />
     </a>
     <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-20231f?style=flat-square" alt="macOS and Windows" />
-    <img src="https://img.shields.io/badge/Powered%20by-Mofli%200.4%20%2B%20Tauri%20v2-d97a43?style=flat-square" alt="Powered by Mofli 0.4 and Tauri v2" />
+    <img src="https://img.shields.io/badge/Powered%20by-Mofli%200.6%20%2B%20Tauri%20v2-d97a43?style=flat-square" alt="Powered by Mofli 0.6 and Tauri v2" />
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-MIT-726b60?style=flat-square" alt="MIT License" />
     </a>
   </p>
 </div>
 
-**Mofli Deskpet** is a lightweight cross-platform desktop pet for **macOS** and **Windows**, built on the [Mofli 0.4](https://github.com/iHeyTang/Mofli) interactive pet engine and **Tauri v2**. Perched quietly in the corner of your screen, it reacts in real time to your keyboard and mouse with native **3D material-shaded paws** and **11 interactive stage props**.
+**Mofli** is a lightweight (<7 MB) cross-platform desktop pet for **macOS** and **Windows**, built on the [Mofli 0.6](https://github.com/iHeyTang/Mofli) interactive pet engine and **Tauri v2**. Perched quietly in the corner of your screen, it reacts in real time to your keyboard, mouse, and desktop plugins with native **3D material-shaded paws**, **custom declarative eyes**, **multi-stop body gradients**, and **13 interactive stage props**.
 
 ## Highlights
 
-- **Native 3D Material Paws + 11 Interactive Stage Props**
-  - **Articulated 3D Paws**: Powered directly by Mofli 0.4 with spherical depth occlusion, secondary spring physics, and **real-time WebGL2 fur / velvet / felt / clay shading** matching the pet's body.
-  - **11 Reactive Props**: Switch anytime between the **Mechanical Desk** (`Retro Cream`, `Studio`, `Midnight Slate` themes + 3D floating keycaps + independent keyboard/mouse toggles), **Mini Laptop** (paws reach behind the open lid!), **Drawing Tablet**, **Acoustic Guitar** (strums with acoustic wave rings), **Retro Gamepad**, **Mini Synth**, **Wooden Fish** (`+1` karma on every tap), **Retro Camera**, **Open Book**, **Warm Mug**, **Studio Mic**, or a clean paws-only mode.
-- **Standalone Mofli Workshop Window**
-  - Opens cleanly in a separate centered two-column window (`860×620`, resizable) while your desktop pet stays undisturbed in place.
-  - Full Mofli 0.4 Grove catalog built in: **26 curated multi-color, multi-material presets** (8 cozy cats including **Tabby**, **Calico**, and **Panda** + 18 official Mofli characters), **4 base skins, 11 body contours, 8 artistic materials**, and **all 53 illustrated vector accessories** (including 5 shader-dyed coat markings).
-  - Save unlimited **custom presets** with one click, or import any pet JSON exported from [`@mofli/studio`](https://www.npmjs.com/package/@mofli/studio).
+- **Powered by Mofli 0.6: Custom Eyes, Multi-Stop Gradients, Bone Chains & 13 Props**
+  - **6 Declarative Custom Eyes**: Sparkle Eyes, Cat Slit Eyes, Plush Button Eyes, Starlight Eyes, Cyber LED Visor, and Kaomoji Line Eyes — with automatic curtain/squash blinking, gaze tracking, accent tinting, and full glasses stacking.
+  - **Body Gradients & Parametric Surface Sliders**: 8 curated linear/radial gradients + custom dual-stop picker across fluffy, velvet, felt, clay, vinyl, ceramic, paper, and matte shaders (synced onto 3D paws), plus live `fluff`, `sheen`, `shading`, and `outlineWidth` tuning.
+  - **13 Reactive Props & 63 Wearables**: Switch anytime between Mechanical Desk, Mini Laptop, Drawing Tablet, Acoustic Guitar, Retro Gamepad, Mini Synth, Wooden Fish (`+1`), Retro Camera, Bubble Tea, Magic Wand, Open Book, Warm Mug, Studio Mic, or paws-only mode — plus flexible bone-chain accessories (`kitsune-tail`, `flowing-ribbon`, `signal-antenna`).
+- **Standalone Mofli Workshop & Multi-Pet Crowd**
+  - Includes **32 curated presets** (8 fluffy cats + 24 official Mofli characters), **6 declarative silhouettes**, **11 classic contours**, and up to **5 simultaneous desktop buddies** with soft-body squish physics and active hop greetings.
+  - One-click sync with the [Mofli AI Pet Studio](https://mofli.superun.yun/studio) and personal Cloud Vault.
+- **Desktop Plugin Center & Local HTTP / MCP Gateway**
+  - Ships clean and plugin-free out of the box; one-click install official or community plugins (Off-work Countdown, Pomodoro Focus, Hydration & Eye-Care, Quick Reminders, Payday Tracker, AI Agent Status Monitor for Claude Code / Gemini CLI / Codex / Cursor) with Mofli 0.6 `hop` & custom runtime signal APIs.
 - **Privacy-First Automatic Eye-Covering Shield**
   - Native read-only OS listeners map physical key positions only — **no typed text or passwords are ever recorded or uploaded**.
-  - Automatically detects sensitive/password inputs on macOS (`IsSecureEventInputEnabled` — password fields, terminal `sudo`, Keychain, 1Password, etc.) and Windows (`ES_PASSWORD`, `EM_GETPASSWORDCHAR`, Windows Security & password managers): immediately halts keystroke listening, clears floating caps, and **raises both 3D paws to cover its eyes** until you finish.
+  - Automatically detects sensitive/password inputs on macOS (`IsSecureEventInputEnabled`) and Windows (`ES_PASSWORD`, `EM_GETPASSWORDCHAR`, Windows Security & password managers), immediately halting keystroke listening and raising both 3D paws to cover its eyes.
 - **Built for Everyday Desktop Companionship**
-  - Native **launch at login** toggle, single-instance guard on Windows, frameless always-on-top transparency, click-through lock mode, continuous head petting, idle dozing, and system tray controls.
+  - Native launch-at-login, in-app update checks, single-instance guard, frameless always-on-top transparency, click-through lock mode, continuous head petting, idle dozing, and system tray controls.
 
 ## Workshop Preview
 
@@ -68,18 +70,18 @@ Grab the installer for your platform from [GitHub Releases](https://github.com/i
 
 | Platform | Recommended Installer |
 | --- | --- |
-| **macOS (Apple Silicon)** | `Mofli.Deskpet_*_aarch64.dmg` |
-| **macOS (Intel)** | `Mofli.Deskpet_*_x64.dmg` |
-| **Windows (x64)** | `Mofli.Deskpet_*_x64-setup.exe` (or `.msi`) |
+| **macOS (Apple Silicon)** | `Mofli_*_aarch64.dmg` |
+| **macOS (Intel)** | `Mofli_*_x64.dmg` |
+| **Windows (x64)** | `Mofli_*_x64-setup.exe` (or `.msi`) |
 
 <details>
 <summary><strong>macOS first-launch & Input Monitoring notes</strong></summary>
 
-1. **Unsigned prototype notice**: Early open-source releases are not Apple-notarized yet. After dragging `Mofli Deskpet.app` into Applications, if Gatekeeper warns about an unverified developer, run once in Terminal:
+1. **Unsigned prototype notice**: Early open-source releases are not Apple-notarized yet. After dragging `Mofli.app` into Applications, if Gatekeeper warns about an unverified developer, run once in Terminal:
    ```bash
-   xattr -cr "/Applications/Mofli Deskpet.app"
+   xattr -cr "/Applications/Mofli.app"
    ```
-2. **Global keyboard reactivity**: Enable **Mofli Deskpet** under **System Settings → Privacy & Security → Input Monitoring** and relaunch. Without it, the pet still displays and tracks your cursor smoothly.
+2. **Global keyboard reactivity**: Enable **Mofli** under **System Settings → Privacy & Security → Input Monitoring** and relaunch. Without it, the pet still displays and tracks your cursor smoothly.
 
 </details>
 
@@ -92,7 +94,7 @@ Early releases are not yet Authenticode-signed. If Microsoft Defender SmartScree
 
 ## Run from Source
 
-Requires Node.js >= 22 and Rust >= 1.90:
+Requires Node.js >= 22 and Rust >= 1.92:
 
 ```bash
 git clone https://github.com/iHeyTang/mofli-deskpet.git
