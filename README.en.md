@@ -77,10 +77,7 @@ Grab the installer for your platform from [GitHub Releases](https://github.com/i
 <details>
 <summary><strong>macOS first-launch & Input Monitoring notes</strong></summary>
 
-1. **Unsigned prototype notice**: Early open-source releases are not Apple-notarized yet. After dragging `Mofli.app` into Applications, if Gatekeeper warns about an unverified developer, run once in Terminal:
-   ```bash
-   xattr -cr "/Applications/Mofli.app"
-   ```
+1. **Install on macOS**: Official DMGs are signed with Developer ID and notarized by Apple starting with v0.3.1. Open the DMG for your Mac, drag `Mofli.app` into Applications, and double-click the app.
 2. **Global keyboard reactivity**: Enable **Mofli** under **System Settings → Privacy & Security → Input Monitoring** and relaunch. Without it, the pet still displays and tracks your cursor smoothly.
 
 </details>

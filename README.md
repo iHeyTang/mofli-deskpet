@@ -77,10 +77,7 @@
 <details>
 <summary><strong>macOS 首次启动与输入监控权限说明</strong></summary>
 
-1. **未公证提示处理**：当前早期开源版本尚未接入 Apple 开发者公证，将 `Mofli.app` 拖入「应用程序」后，如通过 Safari / Chrome 下载遇到“已损坏”或“无法验证开发者”提示，在终端执行一次：
-   ```bash
-   xattr -cr "/Applications/Mofli.app"
-   ```
+1. **安装 macOS 版**：从 v0.3.1 起，官方 DMG 使用 Developer ID 签名并通过 Apple 公证。打开对应芯片的 DMG，将 `Mofli.app` 拖入「应用程序」后双击打开。
 2. **开启全局敲键联动**：如需在切换到其他软件时桌宠也跟着敲键盘，请在 **系统设置 → 隐私与安全性 → 输入监控** 勾选 **Mofli** 并重启应用。未授权时仍可正常显示、拖动并跟随鼠标移动。
 
 </details>

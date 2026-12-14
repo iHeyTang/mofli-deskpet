@@ -1,6 +1,8 @@
 mod gateway;
 mod hosts;
 mod input;
+#[cfg(desktop)]
+mod legacy_data;
 mod plugins;
 
 use input::PermissionStatus;
@@ -1754,7 +1756,13 @@ pub fn run() {
             .plugin(tauri_plugin_autostart::init(
                 tauri_plugin_autostart::MacosLauncher::LaunchAgent,
                 None,
-            ));
+            ))
+            .plugin(
+                tauri::plugin::Builder::<_, ()>::new("legacy-data")
+                    // Plugin initialization runs before Tauri creates the main WebView.
+                    .setup(|app, _| legacy_data::migrate(app))
+                    .build(),
+            );
     }
 
     builder

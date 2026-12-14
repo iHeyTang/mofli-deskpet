@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mofli",
-  "version": "0.3.0",
-  "identifier": "dev.mofli.deskpet",
+  "version": "0.3.1",
+  "identifier": "com.iheytang.mofli.deskpet",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:14520",

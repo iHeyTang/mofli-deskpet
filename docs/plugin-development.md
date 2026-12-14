@@ -43,8 +43,8 @@ npm run plugins:pack -- mofli.health-buddy mofli.pomodoro-focus
 1. 点击右上角 **导入插件包**，选择任意 `.mofli-plugin.json` 文件即可安装或升级。
 2. 如果导入的插件 ID 与内置官方插件相同，宿主会自动进入 **「本地更新覆盖」** 模式运行新版；随时可点详情页右上角的 **还原内置** 一键回退到主程序内置版本。
 3. 开发者也可以直接点击 **插件目录** 将开发中的文件夹放到以下路径，再点 **扫描 / 热重载** 实时调试：
-   - **macOS**：`~/Library/Application Support/dev.mofli.deskpet/plugins/`
-   - **Windows**：`%APPDATA%\dev.mofli.deskpet\plugins\`
+   - **macOS**：`~/Library/Application Support/com.iheytang.mofli.deskpet/plugins/`
+   - **Windows**：`%APPDATA%\com.iheytang.mofli.deskpet\plugins\`
 
 ---
 

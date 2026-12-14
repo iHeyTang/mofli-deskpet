@@ -21,10 +21,18 @@ npx tauri signer generate -w ~/.tauri/mofli-deskpet.key
    - `TAURI_SIGNING_PRIVATE_KEY`：粘贴 `~/.tauri/mofli-deskpet.key` 文件内容
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码（如无则留空）
 
-## 2. 平台代码签名（可选）
+## 2. 平台代码签名
 
-- **macOS 公证签名**：在 GitHub Actions Secrets 中配置 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`。
-- **Windows 代码签名**：可通过 [SignPath Foundation](https://signpath.org/) 申请免费开源签名，或配置商业 Authenticode 证书。
+macOS 对外发行需要 [Developer ID Application 证书与 Apple 公证](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)。在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 配置以下项目：
+
+- `APPLE_CERTIFICATE`：包含证书及对应私钥的 `.p12` 的 Base64 内容。
+- `APPLE_CERTIFICATE_PASSWORD`：导出 `.p12` 时设置的密码。
+- `APPLE_SIGNING_IDENTITY`：证书的完整名称，以 `Developer ID Application: ` 开头。
+- `APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`：有权为该团队提交公证的 Apple 账号、App 专用密码及 Team ID。
+
+Tauri 对 `.app` 签名并公证后，`scripts/build-macos-release.sh` 核验应用签名、票据和 Gatekeeper，再对 DMG 提交公证、附上票据并验证。任何一步失败，该架构的安装包都不会上传到 Release。Minisign 更新签名通过上一节的密钥独立配置。
+
+Windows 代码签名可通过 [SignPath Foundation](https://signpath.org/) 申请免费开源签名，或配置商业 Authenticode 证书。
 
 ## 3. 打 Tag 自动构建三端安装包
 
@@ -46,3 +54,5 @@ GitHub Actions 会自动构建：
 - Windows x64 (`-setup.exe` / `.msi`)
 
 构建产物会先保存为 **Draft Release**，检查无误后在 GitHub Releases 页面点击 **Publish release** 即可正式公开。
+
+macOS 草稿验收时，在 Apple Silicon 与 Intel 的干净环境分别用浏览器下载对应 DMG，将 Mofli 拖入「应用程序」，保留下载隔离属性并从 Finder 首次打开。确认应用正常启动后，再验证官网正式下载入口实际返回该版本。
