@@ -2145,6 +2145,7 @@ version = "0.3.1"
 dependencies = [
  "reqwest",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

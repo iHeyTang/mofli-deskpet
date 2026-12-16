@@ -47,6 +47,7 @@ import type {
   CrowdDragSignal,
   DeskSettings,
   DesktopWorkArea,
+  SavedAppearancePreset,
 } from "./types.js";
 import {
   DeskWorkshopUI,
@@ -1159,7 +1160,7 @@ async function bootstrapMainPetWindow(
   bridge.onPluginCommand((cmd) => {
     void pluginManager.handleIpcCommand(cmd);
   });
-  void pluginManager.init(BUILTIN_PLUGINS);
+  const pluginInventoryReady = pluginManager.init(BUILTIN_PLUGINS);
 
   // Restore saved buddy windows sequentially on startup so each gets a crisp non-overlapping spot!
   if (buddies.length > 0) {
@@ -1228,105 +1229,92 @@ async function bootstrapMainPetWindow(
     crowd.handleDrag(signal);
   });
 
-  // One-click import from the official Mofli AI Pet Studio (127.0.0.1 loopback or mofli-deskpet:// deep link)
+  const applyStudioImport = async (req: Omit<StudioImportRequest, "requestId">) => {
+    const mode = req.mode ?? "replace-main";
+    const slot = mode === "add-buddy" ? allocateNextBuddySlot(buddies) : null;
+    if (mode === "add-buddy" && !slot) {
+      throw new Error(`桌面已达到 ${MAX_CROWD_PETS} 只桌宠的上限，请先腾出一个伙伴位置。`);
+    }
+
+    const imported = controller.importCreatureJson(JSON.stringify(req.bundle));
+    const petName = req.name?.trim() || imported.bundle.config.skin?.name?.trim() || "AI 专属桌宠";
+    const normalized = normalizeImportedBundleForSettings(imported.bundle, settings);
+    const candidateSettings: DeskSettings = {
+      ...settings,
+      presetId: "custom",
+      propId: normalized.propId,
+      attachments: normalized.attachments,
+      attachmentColors: normalized.attachmentColors,
+      bodyColor: normalized.bodyColor,
+      material: normalized.material,
+      eyeStyle: normalized.eyeStyle,
+      surfaceStyle: normalized.surfaceStyle,
+      customConfig: null,
+      customBundle: normalized.bundle,
+    };
+
+    if (slot) {
+      const buddy: BuddyProfile = {
+        id: slot,
+        name: petName,
+        settings: { ...structuredClone(candidateSettings), savedPresets: [] },
+      };
+      // Reserve the slot and store the profile before its WebView reads it on startup.
+      buddies = [...buddies, buddy];
+      saveBuddies(buddies);
+      try {
+        await spawnAndRegisterBuddy(buddy);
+      } catch {
+        await bridge.closeBuddyWindow(slot).catch(() => {});
+        buddies = buddies.filter((item) => item.id !== slot);
+        saveBuddies(buddies);
+        crowd.removeBody(slot);
+        syncCrowdModeFlag();
+        throw new Error("无法打开新伙伴窗口，请稍后重试。");
+      }
+      void bridge.emitCrowdEvent("crowd-roster-sync", {
+        source: "main",
+        buddies,
+      } satisfies BuddyRosterSyncPayload);
+    }
+
+    const { next: withPreset, saved } = upsertSavedPreset(
+      { ...candidateSettings, savedPresets: settings.savedPresets },
+      petName,
+    );
+    if (mode === "replace-main") {
+      applySettingsLocal(withPreset, true);
+      controller.petNow("crown");
+    } else {
+      applySettingsLocal({ ...settings, savedPresets: withPreset.savedPresets }, true);
+    }
+
+    const message = mode === "add-buddy"
+      ? `新伙伴「${petName}」已加入桌面！`
+      : mode === "save-preset"
+        ? `已收藏「${petName}」到预设库！`
+        : `已一键换装为「${petName}」！`;
+    return {
+      petName,
+      mode,
+      message,
+      customAttachmentCount: imported.customAttachmentCount,
+      savedPresetId: saved.id,
+    };
+  };
+
+  // Direct requests and desktop deep links use the same import operation.
   const handleStudioImport = async (req: StudioImportRequest) => {
     try {
-      const imported = controller.importCreatureJson(JSON.stringify(req.bundle));
-      const skin = imported.bundle.config.skin;
-      const petName = req.name?.trim() || skin?.name?.trim() || "AI 专属桌宠";
-      const normalized = normalizeImportedBundleForSettings(
-        imported.bundle,
-        settings,
-      );
-
-      const candidateSettings: DeskSettings = {
-        ...settings,
-        presetId: "custom",
-        propId: normalized.propId,
-        attachments: normalized.attachments,
-        attachmentColors: normalized.attachmentColors,
-        bodyColor: normalized.bodyColor,
-        material: normalized.material,
-        eyeStyle: normalized.eyeStyle,
-        surfaceStyle: normalized.surfaceStyle,
-        customConfig: null,
-        customBundle: normalized.bundle,
-      };
-      const { next: withPreset, saved } = upsertSavedPreset(
-        candidateSettings,
-        petName,
-      );
-
-      let appliedMode = req.mode || "replace-main";
-
-      if (appliedMode === "add-buddy" && buddies.length + 1 < MAX_CROWD_PETS) {
-        const slot = allocateNextBuddySlot(buddies);
-        if (slot) {
-          const buddySettings: DeskSettings = {
-            ...structuredClone(candidateSettings),
-            savedPresets: [],
-          };
-          const buddy: BuddyProfile = {
-            id: slot,
-            name: petName,
-            settings: buddySettings,
-          };
-          buddies = [...buddies, buddy];
-          saveBuddies(buddies);
-          applySettingsLocal(
-            { ...settings, savedPresets: withPreset.savedPresets },
-            true,
-          );
-          await spawnAndRegisterBuddy(buddy);
-          void bridge.emitCrowdEvent("crowd-roster-sync", {
-            source: "main",
-            buddies,
-          } satisfies BuddyRosterSyncPayload);
-          pill.showToast(`新伙伴「${petName}」已从 AI 工坊降临桌面！`);
-        } else {
-          appliedMode = "replace-main";
-          applySettingsLocal(withPreset, true);
-          controller.petNow("crown");
-          pill.showToast(`已从 AI 工坊一键导入「${petName}」！`);
-        }
-      } else if (appliedMode === "save-preset") {
-        applySettingsLocal(
-          { ...settings, savedPresets: withPreset.savedPresets },
-          true,
-        );
-        pill.showToast(`已收藏「${petName}」到预设库！`);
-      } else {
-        appliedMode = "replace-main";
-        applySettingsLocal(withPreset, true);
-        controller.petNow("crown");
-        pill.showToast(`已从 AI 工坊一键导入「${petName}」！`);
-      }
-
-      await bridge.respondStudioImport(req.requestId, {
-        ok: true,
-        petName,
-        mode: appliedMode,
-        customAttachmentCount: imported.customAttachmentCount,
-        savedPresetId: saved.id,
-      });
+      const { message, ...result } = await applyStudioImport(req);
+      pill.showToast(message);
+      await bridge.respondStudioImport(req.requestId, { ok: true, ...result });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "无效的桌宠配置";
       pill.showToast(`导入失败：${msg}`);
-      await bridge.respondStudioImport(req.requestId, {
-        ok: false,
-        error: msg,
-      });
+      await bridge.respondStudioImport(req.requestId, { ok: false, error: msg });
     }
   };
-
-  bridge.onStudioImport((req) => {
-    void handleStudioImport(req);
-  });
-  void bridge.takePendingStudioImports().then((pending) => {
-    for (const item of pending) {
-      void handleStudioImport(item);
-    }
-  });
 
   // Online 1-click live dress-up from browser (Studio, Community, or Cloud Vault)
   const handleStudioEquip = async (req: StudioEquipRequest) => {
@@ -1334,18 +1322,17 @@ async function bootstrapMainPetWindow(
       const title = req.title?.trim() || "云端资源";
 
       if (req.kind === "pet") {
-        // Reuse full pet import pipeline
-        await handleStudioImport({
-          requestId: "",
+        const { petName, message } = await applyStudioImport({
           bundle: req.payload,
           mode: req.mode ?? "replace-main",
           name: title,
         });
+        pill.showToast(message);
         await bridge.respondStudioEquip(req.requestId, {
           ok: true,
           kind: "pet",
-          appliedName: title,
-          message: `已一键换装为「${title}」！`,
+          appliedName: petName,
+          message,
         });
         return;
       }
@@ -1427,17 +1414,19 @@ async function bootstrapMainPetWindow(
 
   // One-click Cloud Vault -> Local Deskpet batch sync for offline dressing
   const handleVaultSync = async (req: VaultSyncRequest) => {
-    let syncedPets = 0;
     let syncedAccessories = 0;
     let syncedProps = 0;
     let syncedPlugins = 0;
     const errors: string[] = [];
+    const pluginInstalls: Promise<void>[] = [];
 
-    let nextSettings = structuredClone(settings);
+    const pendingPresets = new Map<string, SavedAppearancePreset>();
 
     for (const item of req.items ?? []) {
       try {
         if (item.kind === "pet") {
+          const vaultItemId = typeof item.id === "string" ? item.id.trim() : "";
+          if (!vaultItemId) throw new Error("云仓库形象缺少资源标识");
           const imported = controller.importCreatureJson(
             JSON.stringify(item.payload),
           );
@@ -1445,10 +1434,10 @@ async function bootstrapMainPetWindow(
           const petName = item.title?.trim() || skin?.name?.trim() || "云端桌宠";
           const normalized = normalizeImportedBundleForSettings(
             imported.bundle,
-            nextSettings,
+            settings,
           );
           const candidate: DeskSettings = {
-            ...nextSettings,
+            ...settings,
             presetId: "custom",
             propId: normalized.propId,
             attachments: normalized.attachments,
@@ -1460,12 +1449,8 @@ async function bootstrapMainPetWindow(
             customConfig: null,
             customBundle: normalized.bundle,
           };
-          const { next: withPreset } = upsertSavedPreset(candidate, petName);
-          nextSettings = {
-            ...nextSettings,
-            savedPresets: withPreset.savedPresets,
-          };
-          syncedPets++;
+          const { saved } = upsertSavedPreset(candidate, petName, vaultItemId);
+          pendingPresets.set(saved.id, saved);
         } else if (item.kind === "accessory" || item.kind === "prop") {
           const parsed = parseIncomingVaultAttachment({
             vaultItemId: item.id,
@@ -1481,10 +1466,17 @@ async function bootstrapMainPetWindow(
           if (item.kind === "accessory") syncedAccessories++;
           else syncedProps++;
         } else if (item.kind === "plugin") {
-          await pluginManager.installPackageBundle(JSON.stringify(item.payload), {
+          const install = pluginManager.installPackageBundle(JSON.stringify(item.payload), {
             rethrow: true,
           });
-          syncedPlugins++;
+          pluginInstalls.push(install.then(
+            () => { syncedPlugins++; },
+            (error: unknown) => {
+              errors.push(`${item.title}: ${error instanceof Error ? error.message : "同步失败"}`);
+            },
+          ));
+        } else {
+          throw new Error("不支持的资源类型");
         }
       } catch (err) {
         errors.push(
@@ -1493,36 +1485,60 @@ async function bootstrapMainPetWindow(
       }
     }
 
-    controller.syncVaultRegistry();
-    if (syncedPets > 0) {
-      applySettingsLocal(nextSettings, true);
-    }
-    void bridge.emitCrowdEvent("vault-updated", { ts: Date.now() }, "settings");
-
+    await Promise.all(pluginInstalls);
+    const syncedPets = pendingPresets.size;
     const totalSynced =
       syncedPets + syncedAccessories + syncedProps + syncedPlugins;
+    const error = totalSynced === 0
+      ? errors.length > 0 ? "云仓库同步失败，没有项目写入本地。" : "没有可同步的仓库项目。"
+      : undefined;
     if (totalSynced > 0) {
+      if (syncedAccessories + syncedProps > 0) controller.syncVaultRegistry();
+      if (syncedPets > 0) {
+        // Plugin activation may have yielded to live edits. Merge into the current preset list.
+        const existingIds = new Set(settings.savedPresets.map((preset) => preset.id));
+        const added = Array.from(pendingPresets.values())
+          .filter((preset) => !existingIds.has(preset.id))
+          .reverse();
+        const updated = settings.savedPresets.map((preset) =>
+          pendingPresets.get(preset.id) ?? preset,
+        );
+        applySettingsLocal({ ...settings, savedPresets: [...added, ...updated] }, true);
+      }
+      void bridge.emitCrowdEvent("vault-updated", { ts: Date.now() }, "settings");
       controller.petNow("crown");
-      pill.showToast(`云端仓库已同步到本地（共 ${totalSynced} 项，工坊可随时换装）！`);
+      pill.showToast(errors.length > 0
+        ? `已同步 ${totalSynced} 项，${errors.length} 项失败。`
+        : `云端仓库已同步到本地（共 ${totalSynced} 项）！`);
+    } else if (error) {
+      pill.showToast(error);
     }
 
     await bridge.respondVaultSync(req.requestId, {
-      ok: true,
+      ok: totalSynced > 0,
       syncedPets,
       syncedAccessories,
       syncedProps,
       syncedPlugins,
       totalSynced,
       errors: errors.length > 0 ? errors : undefined,
+      error,
     });
   };
 
-  bridge.onStudioEquip((req) => {
-    void handleStudioEquip(req);
-  });
-  bridge.onVaultSync((req) => {
-    void handleVaultSync(req);
-  });
+  void Promise.all([
+    pluginInventoryReady,
+    bridge.onStudioImport((req) => void handleStudioImport(req)),
+    bridge.onStudioEquip((req) => void handleStudioEquip(req)),
+    bridge.onVaultSync((req) => void handleVaultSync(req)),
+  ])
+    .then(() => bridge.takePendingStudioImports())
+    .then((pending) => {
+      for (const item of pending) {
+        void handleStudioImport(item);
+      }
+    })
+    .catch((error) => console.error("Failed to start the Studio bridge:", error));
 
   bridge.onCrowdEvent<BuddyRosterSyncPayload>("crowd-roster-sync", (payload) => {
     if (payload.source === "main") return;

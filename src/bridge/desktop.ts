@@ -192,18 +192,18 @@ export interface DesktopBridge {
     requestId: string,
     response: GatewayMcpCallResponse,
   ): Promise<void>;
-  onStudioImport(cb: (req: StudioImportRequest) => void): () => void;
+  onStudioImport(cb: (req: StudioImportRequest) => void): Promise<() => void>;
   respondStudioImport(
     requestId: string,
     response: StudioImportResponse,
   ): Promise<void>;
   takePendingStudioImports(): Promise<StudioImportRequest[]>;
-  onStudioEquip(cb: (req: StudioEquipRequest) => void): () => void;
+  onStudioEquip(cb: (req: StudioEquipRequest) => void): Promise<() => void>;
   respondStudioEquip(
     requestId: string,
     response: StudioEquipResponse,
   ): Promise<void>;
-  onVaultSync(cb: (req: VaultSyncRequest) => void): () => void;
+  onVaultSync(cb: (req: VaultSyncRequest) => void): Promise<() => void>;
   respondVaultSync(
     requestId: string,
     response: VaultSyncResponse,
@@ -212,6 +212,7 @@ export interface DesktopBridge {
     pluginsDir: string | null;
     records: ExternalPluginRecord[];
   }>;
+  validatePluginCompatibility(minAppVersion: string): Promise<void>;
   installExternalPlugin(
     manifestJson: string,
     entryCode: string,
@@ -531,11 +532,7 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
         await invoke("respond_gateway_mcp", { requestId, response });
       },
       onStudioImport(cb) {
-        return makeTauriListener<StudioImportRequest>(
-          listen,
-          "studio-import-creature",
-          cb,
-        );
+        return listen<StudioImportRequest>("studio-import-creature", ({ payload }) => cb(payload));
       },
       async respondStudioImport(requestId, response) {
         if (!requestId) return;
@@ -545,22 +542,14 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
         return invoke<StudioImportRequest[]>("take_pending_studio_imports");
       },
       onStudioEquip(cb) {
-        return makeTauriListener<StudioEquipRequest>(
-          listen,
-          "studio-equip-resource",
-          cb,
-        );
+        return listen<StudioEquipRequest>("studio-equip-resource", ({ payload }) => cb(payload));
       },
       async respondStudioEquip(requestId, response) {
         if (!requestId) return;
         await invoke("respond_studio_equip", { requestId, response });
       },
       onVaultSync(cb) {
-        return makeTauriListener<VaultSyncRequest>(
-          listen,
-          "vault-sync-items",
-          cb,
-        );
+        return listen<VaultSyncRequest>("vault-sync-items", ({ payload }) => cb(payload));
       },
       async respondVaultSync(requestId, response) {
         if (!requestId) return;
@@ -571,6 +560,9 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
           pluginsDir: string | null;
           records: ExternalPluginRecord[];
         }>("list_external_plugins");
+      },
+      async validatePluginCompatibility(minAppVersion) {
+        await invoke("validate_plugin_compatibility", { minAppVersion });
       },
       async installExternalPlugin(manifestJson, entryCode) {
         return invoke<{ id: string; dirPath: string }>(
@@ -895,18 +887,18 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
       return () => {};
     },
     async respondGatewayMcp() {},
-    onStudioImport() {
+    async onStudioImport() {
       return () => {};
     },
     async respondStudioImport() {},
     async takePendingStudioImports() {
       return [];
     },
-    onStudioEquip() {
+    async onStudioEquip() {
       return () => {};
     },
     async respondStudioEquip() {},
-    onVaultSync() {
+    async onVaultSync() {
       return () => {};
     },
     async respondVaultSync() {},
@@ -922,6 +914,8 @@ export async function createDesktopBridge(): Promise<DesktopBridge> {
         return { pluginsDir: null, records: [] };
       }
     },
+    // A browser preview has no installed desktop client version.
+    async validatePluginCompatibility() {},
     async installExternalPlugin(manifestJson, entryCode) {
       const parsed = JSON.parse(manifestJson) as { id?: string };
       const id = String(parsed.id ?? "").trim();

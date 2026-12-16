@@ -67,11 +67,11 @@ fn dispatch_or_queue_studio_import(
     payload: gateway::StudioImportEventPayload,
 ) {
     if let Some(state) = app.try_state::<PendingStudioImportsState>() {
-        if !state.ready.load(Ordering::Acquire) {
-            if let Ok(mut guard) = state.queue.lock() {
+        if let Ok(mut guard) = state.queue.lock() {
+            if !state.ready.load(Ordering::Acquire) {
                 guard.push(payload);
+                return;
             }
-            return;
         }
     }
     if let Some(win) = app.get_webview_window("main") {
@@ -136,10 +136,14 @@ fn handle_deep_link_url(app: &AppHandle, raw_url: &str) {
 
 #[tauri::command]
 fn take_pending_studio_imports(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, PendingStudioImportsState>,
 ) -> Vec<gateway::StudioImportEventPayload> {
-    state.ready.store(true, Ordering::Release);
+    if window.label() != "main" {
+        return Vec::new();
+    }
     if let Ok(mut guard) = state.queue.lock() {
+        state.ready.store(true, Ordering::Release);
         std::mem::take(&mut *guard)
     } else {
         Vec::new()
@@ -1884,6 +1888,7 @@ pub fn run() {
             gateway::respond_vault_sync,
             take_pending_studio_imports,
             plugins::list_external_plugins,
+            plugins::validate_plugin_compatibility,
             plugins::install_external_plugin,
             plugins::remove_external_plugin,
             plugins::open_plugins_dir,
@@ -1906,6 +1911,15 @@ pub fn run() {
             update_pet_drag,
             end_pet_drag,
         ])
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                if let Some(state) = webview.try_state::<PendingStudioImportsState>() {
+                    state.ready.store(false, Ordering::Release);
+                }
+            }
+        })
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);

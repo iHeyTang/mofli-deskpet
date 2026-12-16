@@ -45,6 +45,33 @@ const ENABLED_STORAGE_KEY = "mofli.deskpet.plugins.enabled.v1";
 const CONFIG_STORAGE_KEY = "mofli.deskpet.plugins.config.v1";
 const KV_STORAGE_PREFIX = "mofli.deskpet.plugins.kv.v1.";
 
+// Allow time to restore the previous version within the gateway's install deadline.
+const ACTIVATION_TIMEOUT_MS = 2_000;
+const DEACTIVATION_TIMEOUT_MS = 400;
+
+async function waitForPlugin<T>(
+  operation: () => T | Promise<T>,
+  deadline: number,
+  message: string,
+): Promise<T> {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw new Error(message);
+
+  let timer: number | undefined;
+  try {
+    const result = await Promise.race([
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error(message)), remaining);
+      }),
+      Promise.resolve().then(operation),
+    ]);
+    if (performance.now() >= deadline) throw new Error(message);
+    return result;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 const VALID_PERMISSIONS = new Set<PluginPermission>([
   "pet:perform",
   "pet:observe",
@@ -82,6 +109,7 @@ export interface PluginHostBridge {
     pluginsDir: string | null;
     records: ExternalPluginRecord[];
   }>;
+  validatePluginCompatibility(minAppVersion: string): Promise<void>;
   installExternalPlugin(
     manifestJson: string,
     entryCode: string,
@@ -99,9 +127,12 @@ interface PluginEntry {
   manifest: PluginManifest;
   dirPath?: string;
   externalCode?: string;
+  pendingUpgrade?: { storage: Map<string, string>; configChanged: boolean };
   builtinFactory?: () => MofliPluginModule;
   enabled: boolean;
   active: boolean;
+  activation?: symbol;
+  activating?: boolean;
   module: MofliPluginModule | null;
   summaryBadge: string | null;
   summaryTone: PluginTone;
@@ -211,6 +242,9 @@ function parseExternalManifest(
     if (!/^[a-z0-9][a-z0-9._-]{1,62}$/i.test(id)) {
       return { error: "manifest.id 格式无效（仅支持字母、数字、点、横线与下划线）" };
     }
+    if (raw.minAppVersion !== undefined && typeof raw.minAppVersion !== "string") {
+      return { error: "插件清单的 minAppVersion 必须是版本号字符串" };
+    }
     const name =
       typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
     const version =
@@ -251,8 +285,7 @@ function parseExternalManifest(
         category,
         tags,
         homepage: typeof raw.homepage === "string" ? raw.homepage : undefined,
-        minAppVersion:
-          typeof raw.minAppVersion === "string" ? raw.minAppVersion : undefined,
+        minAppVersion: raw.minAppVersion,
         icon: raw.icon ?? "puzzle",
         defaultEnabled: false,
         permissions,
@@ -269,11 +302,16 @@ function parseExternalManifest(
 
 async function importExternalEsmModule(
   code: string,
+  deadline: number,
 ): Promise<MofliPluginModule> {
   const blob = new Blob([code], { type: "text/javascript" });
   const blobUrl = URL.createObjectURL(blob);
   try {
-    const mod = (await import(/* @vite-ignore */ blobUrl)) as {
+    const mod = (await waitForPlugin(
+      () => import(/* @vite-ignore */ blobUrl),
+      deadline,
+      "插件加载超时",
+    )) as {
       default?: MofliPluginModule;
       activate?: MofliPluginModule["activate"];
       deactivate?: MofliPluginModule["deactivate"];
@@ -345,6 +383,9 @@ export class PluginManager {
   private snapshotTimer: number | null = null;
   private unlistenGatewayHttp: (() => void) | null = null;
   private unlistenGatewayMcp: (() => void) | null = null;
+  private inventoryReady: Promise<void> = Promise.resolve();
+  private pluginMutations = new Map<string, Promise<void>>();
+  private gatewaySync: Promise<void> = Promise.resolve();
   private destroyed = false;
 
   constructor(
@@ -364,23 +405,37 @@ export class PluginManager {
     });
   }
 
-  async init(builtins: readonly BuiltinPluginDefinition[]): Promise<void> {
+  private runPluginMutation(id: string, operation: () => Promise<void>): Promise<void> {
+    const previous = this.pluginMutations.get(id) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      if (!this.destroyed) await operation();
+    });
+    const finished = next.finally(() => {
+      if (this.pluginMutations.get(id) === settled) this.pluginMutations.delete(id);
+    });
+    const settled = finished.catch(() => {});
+    this.pluginMutations.set(id, settled);
+    return finished;
+  }
+
+  init(builtins: readonly BuiltinPluginDefinition[]): Promise<void> {
     for (const def of builtins) {
       this.registerBuiltin(def);
     }
-
-    await this.scanExternalPlugins(false);
-
-    // Activate all enabled plugins cleanly
-    for (const entry of this.entries.values()) {
-      if (entry.enabled && !entry.error) {
-        await this.activatePlugin(entry.id);
+    this.inventoryReady = this.scanExternalPlugins(false).catch((error) => {
+      console.warn("Failed to scan external plugins:", error);
+    }).then(() => {
+      if (this.destroyed) return;
+      for (const entry of this.entries.values()) {
+        if (entry.enabled && !entry.error) {
+          void this.runPluginMutation(entry.id, () => this.activatePlugin(entry.id));
+        }
       }
-    }
-
-    this.scheduleGatewaySync();
-    this.emitQuickActions();
-    this.emitSnapshotNow();
+      this.scheduleGatewaySync();
+      this.emitQuickActions();
+      this.emitSnapshotNow();
+    });
+    return this.inventoryReady;
   }
 
   private registerBuiltin(def: BuiltinPluginDefinition) {
@@ -419,17 +474,37 @@ export class PluginManager {
     });
   }
 
-  async scanExternalPlugins(activateNewEnabled = true): Promise<void> {
-    try {
-      const { pluginsDir, records } = await this.bridge.listExternalPlugins();
-      this.pluginsDir = pluginsDir;
+  private async scanExternalPlugins(
+    activateNewEnabled = true,
+    onlyPluginId?: string,
+  ): Promise<void> {
+    const beforeScan = new Map(this.entries);
+    const busyBeforeScan = new Set(this.pluginMutations.keys());
+    const { pluginsDir, records } = await this.bridge.listExternalPlugins();
+    if (this.destroyed) return;
+    this.pluginsDir = pluginsDir;
 
-      const seenExternalIds = new Set<string>();
-      for (const record of records) {
-        const parsed = parseExternalManifest(record);
-        if ("error" in parsed) {
-          const fallbackId = record.id || `invalid-${seenExternalIds.size + 1}`;
-          seenExternalIds.add(fallbackId);
+    const changes: Promise<void>[] = [];
+    const updateEntry = async (id: string, apply: () => Promise<void>) => {
+      if (onlyPluginId || !activateNewEnabled) {
+        await apply();
+      } else if (!busyBeforeScan.has(id) && !this.pluginMutations.has(id)) {
+        changes.push(this.runPluginMutation(id, async () => {
+          if (this.entries.get(id) === beforeScan.get(id)) await apply();
+        }));
+      }
+    };
+
+    const seenExternalIds = new Set<string>();
+    for (const record of records) {
+      const parsed = parseExternalManifest(record);
+      if (onlyPluginId && onlyPluginId !== ("error" in parsed ? record.id : parsed.manifest.id)) {
+        continue;
+      }
+      if ("error" in parsed) {
+        const fallbackId = record.id || `invalid-${seenExternalIds.size + 1}`;
+        seenExternalIds.add(fallbackId);
+        await updateEntry(fallbackId, async () => {
           const existing = this.entries.get(fallbackId);
           if (existing?.active) {
             await this.deactivatePlugin(fallbackId);
@@ -466,66 +541,61 @@ export class PluginManager {
             overlayListeners: new Set(),
             overlayCards: new Map(),
           });
-          continue;
-        }
+        });
+        continue;
+      }
 
-        const { manifest } = parsed;
-        const bundledDef = this.builtinDefs.get(manifest.id);
-        seenExternalIds.add(manifest.id);
+      const { manifest } = parsed;
+      const bundledDef = this.builtinDefs.get(manifest.id);
+      seenExternalIds.add(manifest.id);
 
+      await updateEntry(manifest.id, async () => {
         const prev = this.entries.get(manifest.id);
-        const wasActive = prev?.active ?? false;
-        if (wasActive) {
-          await this.deactivatePlugin(manifest.id);
-        }
-
         const enabled =
           manifest.id in this.enabledMap
             ? Boolean(this.enabledMap[manifest.id])
             : bundledDef
               ? Boolean(bundledDef.manifest.defaultEnabled)
               : false;
-        const config = sanitizeConfigWithSchema(
-          this.configMap[manifest.id],
-          manifest.settingsSchema,
+        if (
+          !onlyPluginId &&
+          prev?.dirPath === record.dirPath &&
+          prev.externalCode === record.entryCode &&
+          prev.enabled === enabled &&
+          !prev.error &&
+          JSON.stringify(prev.manifest) === JSON.stringify(manifest)
+        ) {
+          return;
+        }
+        if (prev?.active) {
+          await this.deactivatePlugin(manifest.id);
+        }
+        this.entries.set(
+          manifest.id,
+          this.createExternalEntry(manifest, record.entryCode, enabled, record.dirPath),
         );
-
-        this.entries.set(manifest.id, {
-          id: manifest.id,
-          source: bundledDef ? "override" : "external",
-          bundledDef,
-          manifest,
-          dirPath: record.dirPath,
-          externalCode: record.entryCode,
-          enabled,
-          active: false,
-          module: null,
-          summaryBadge: null,
-          summaryTone: "neutral",
-          error: null,
-          config,
-          inspectorSections: [],
-          quickActions: [],
-          quickActionsSig: "",
-          disposables: new Set(),
-          configListeners: new Set(),
-          actionHandlers: new Set(),
-          petSnapshotListeners: new Set(),
-          overlayListeners: new Set(),
-          overlayCards: new Map(),
-        });
 
         if (activateNewEnabled && enabled) {
           await this.activatePlugin(manifest.id);
         }
-      }
+      });
+    }
 
-      // Restore bundled version if an external override was removed; otherwise delete external entry
-      for (const [id, entry] of Array.from(this.entries.entries())) {
-        if (
-          (entry.source === "external" || entry.source === "override") &&
-          !seenExternalIds.has(id)
-        ) {
+    if (onlyPluginId) {
+      if (!seenExternalIds.has(onlyPluginId)) {
+        throw new Error("未在插件目录中找到该插件");
+      }
+      this.scheduleSnapshotEmit();
+      return;
+    }
+
+    // Restore bundled version if an external override was removed; otherwise delete external entry
+    for (const [id, entry] of Array.from(this.entries.entries())) {
+      if (
+        (entry.source === "external" || entry.source === "override") &&
+        !seenExternalIds.has(id)
+      ) {
+        await updateEntry(id, async () => {
           await this.deactivatePlugin(id);
           const bundled = this.builtinDefs.get(id);
           if (bundled) {
@@ -536,12 +606,44 @@ export class PluginManager {
           } else {
             this.entries.delete(id);
           }
-        }
+        });
       }
-      this.scheduleSnapshotEmit();
-    } catch (err) {
-      console.warn("Failed to scan external plugins:", err);
     }
+    await Promise.all(changes);
+    this.scheduleSnapshotEmit();
+  }
+
+  private createExternalEntry(
+    manifest: PluginManifest,
+    externalCode: string,
+    enabled: boolean,
+    dirPath?: string,
+  ): PluginEntry {
+    const bundledDef = this.builtinDefs.get(manifest.id);
+    return {
+      id: manifest.id,
+      source: bundledDef ? "override" : "external",
+      bundledDef,
+      manifest,
+      dirPath,
+      externalCode,
+      enabled,
+      active: false,
+      module: null,
+      summaryBadge: null,
+      summaryTone: "neutral",
+      error: null,
+      config: sanitizeConfigWithSchema(this.configMap[manifest.id], manifest.settingsSchema),
+      inspectorSections: [],
+      quickActions: [],
+      quickActionsSig: "",
+      disposables: new Set(),
+      configListeners: new Set(),
+      actionHandlers: new Set(),
+      petSnapshotListeners: new Set(),
+      overlayListeners: new Set(),
+      overlayCards: new Map(),
+    };
   }
 
   private assertPermission(entry: PluginEntry, perm: PluginPermission) {
@@ -554,7 +656,14 @@ export class PluginManager {
 
   private buildPluginContext(entry: PluginEntry): PluginContext {
     const id = entry.id;
-    const ensure = (perm: PluginPermission) => this.assertPermission(entry, perm);
+    const activation = entry.activation;
+    const requireCurrent = () => {
+      if (entry.activation !== activation) throw new Error("插件已停用");
+    };
+    const ensure = (perm: PluginPermission) => {
+      requireCurrent();
+      this.assertPermission(entry, perm);
+    };
 
     return {
       id,
@@ -672,12 +781,16 @@ export class PluginManager {
       },
 
       config: {
-        get: <T extends Record<string, unknown>>(): T =>
-          structuredClone(entry.config) as T,
+        get: <T extends Record<string, unknown>>(): T => {
+          requireCurrent();
+          return structuredClone(entry.config) as T;
+        },
         update: (patch: Record<string, unknown>) => {
+          requireCurrent();
           this.updatePluginConfig(id, patch);
         },
         onChange: (cb) => {
+          requireCurrent();
           entry.configListeners.add(cb);
           const dispose = () => {
             entry.configListeners.delete(cb);
@@ -691,7 +804,8 @@ export class PluginManager {
         get: <T>(key: string, fallback: T): T => {
           ensure("storage:local");
           try {
-            const raw = localStorage.getItem(`${KV_STORAGE_PREFIX}${id}.${key}`);
+            const storageKey = `${KV_STORAGE_PREFIX}${id}.${key}`;
+            const raw = entry.pendingUpgrade?.storage.get(storageKey) ?? localStorage.getItem(storageKey);
             return raw === null ? fallback : (JSON.parse(raw) as T);
           } catch {
             return fallback;
@@ -700,10 +814,13 @@ export class PluginManager {
         set: (key: string, value: unknown) => {
           ensure("storage:local");
           try {
-            localStorage.setItem(
-              `${KV_STORAGE_PREFIX}${id}.${key}`,
-              JSON.stringify(value),
-            );
+            const storageKey = `${KV_STORAGE_PREFIX}${id}.${key}`;
+            const serialized = JSON.stringify(value);
+            if (entry.pendingUpgrade) {
+              entry.pendingUpgrade.storage.set(storageKey, serialized);
+            } else {
+              localStorage.setItem(storageKey, serialized);
+            }
           } catch {
             // Ignore quota issues
           }
@@ -712,10 +829,12 @@ export class PluginManager {
 
       ui: {
         setInspectorSections: (sections) => {
+          requireCurrent();
           entry.inspectorSections = structuredClone(sections);
           this.scheduleSnapshotEmit();
         },
         onAction: (handler) => {
+          requireCurrent();
           entry.actionHandlers.add(handler);
           const dispose = () => {
             entry.actionHandlers.delete(handler);
@@ -724,6 +843,7 @@ export class PluginManager {
           return dispose;
         },
         setSummary: (badgeText, tone = "neutral") => {
+          requireCurrent();
           if (entry.summaryBadge === badgeText && entry.summaryTone === tone) {
             return;
           }
@@ -732,6 +852,7 @@ export class PluginManager {
           this.scheduleSnapshotEmit();
         },
         setQuickActions: (actions) => {
+          requireCurrent();
           const clean = Array.isArray(actions) ? structuredClone(actions) : [];
           const sig = JSON.stringify(clean);
           if (sig === entry.quickActionsSig) return;
@@ -757,14 +878,12 @@ export class PluginManager {
           ensure("gateway:route");
           const cleanRoute = route.replace(/^\/+/, "").trim();
           const key = `${id}:${cleanRoute}`;
-          this.httpRoutes.set(key, {
-            pluginId: id,
-            route: cleanRoute,
-            handler,
-          });
+          const registration = { pluginId: id, route: cleanRoute, handler };
+          this.httpRoutes.set(key, registration);
           this.scheduleGatewaySync();
           const dispose = () => {
-            if (this.httpRoutes.delete(key)) {
+            if (this.httpRoutes.get(key) === registration) {
+              this.httpRoutes.delete(key);
               this.scheduleGatewaySync();
             }
           };
@@ -774,15 +893,11 @@ export class PluginManager {
         registerMcpTool: (spec: McpToolSpec, handler: McpToolHandler) => {
           ensure("gateway:route");
           const toolName = spec.name.trim();
-          this.mcpTools.set(toolName, {
-            pluginId: id,
-            spec: { ...spec, name: toolName },
-            handler,
-          });
+          const registration = { pluginId: id, spec: { ...spec, name: toolName }, handler };
+          this.mcpTools.set(toolName, registration);
           this.scheduleGatewaySync();
           const dispose = () => {
-            const cur = this.mcpTools.get(toolName);
-            if (cur && cur.pluginId === id) {
+            if (this.mcpTools.get(toolName) === registration) {
               this.mcpTools.delete(toolName);
               this.scheduleGatewaySync();
             }
@@ -870,20 +985,35 @@ export class PluginManager {
     };
   }
 
-  async activatePlugin(pluginId: string): Promise<void> {
+  private isAvailable(entry: PluginEntry | undefined): boolean {
+    return !!entry?.active && !entry.activating && !entry.pendingUpgrade;
+  }
+
+  async activatePlugin(
+    pluginId: string,
+    importedModule?: MofliPluginModule,
+    deadline = performance.now() + ACTIVATION_TIMEOUT_MS,
+  ): Promise<void> {
     const entry = this.entries.get(pluginId);
     if (!entry || entry.active) return;
 
     entry.error = null;
+    entry.activating = true;
+    entry.activation = Symbol(pluginId);
     try {
       let mod: MofliPluginModule;
-      if (entry.source === "builtin" && entry.builtinFactory) {
+      if (importedModule) {
+        mod = importedModule;
+      } else if (entry.source === "builtin" && entry.builtinFactory) {
         mod = entry.builtinFactory();
       } else if (
         (entry.source === "external" || entry.source === "override") &&
         entry.externalCode
       ) {
-        mod = await importExternalEsmModule(entry.externalCode);
+        if (entry.manifest.minAppVersion !== undefined) {
+          await this.bridge.validatePluginCompatibility(entry.manifest.minAppVersion);
+        }
+        mod = await importExternalEsmModule(entry.externalCode, deadline);
       } else {
         throw new Error("插件模块入口缺失");
       }
@@ -891,7 +1021,10 @@ export class PluginManager {
       entry.module = mod;
       entry.active = true;
       const ctx = this.buildPluginContext(entry);
-      await mod.activate(ctx);
+      await waitForPlugin(() => mod.activate(ctx), deadline, "插件激活超时");
+      entry.activating = false;
+      if (entry.overlayCards.size) this.emitOverlayCards();
+      if (entry.quickActions.length) this.emitQuickActions();
       this.scheduleGatewaySync();
       this.scheduleSnapshotEmit();
     } catch (err) {
@@ -906,17 +1039,25 @@ export class PluginManager {
     const entry = this.entries.get(pluginId);
     if (!entry) return;
 
-    const wasActive = entry.active;
+    const module = entry.module;
     entry.active = false;
+    entry.activating = false;
 
-    if (wasActive && entry.module?.deactivate) {
+    // A failed activation may continue asynchronously with its old SDK context.
+    if (keepError) entry.activation = undefined;
+    if (module?.deactivate) {
       try {
-        await entry.module.deactivate();
+        await waitForPlugin(
+          () => module.deactivate?.(),
+          performance.now() + DEACTIVATION_TIMEOUT_MS,
+          "插件停用超时",
+        );
       } catch (err) {
         console.warn(`[plugin:${pluginId}] deactivate error:`, err);
       }
     }
     entry.module = null;
+    entry.activation = undefined;
 
     for (const dispose of Array.from(entry.disposables)) {
       try {
@@ -993,8 +1134,12 @@ export class PluginManager {
       entry.manifest.settingsSchema,
     );
     entry.config = merged;
-    this.configMap[pluginId] = merged;
-    saveJsonMap(CONFIG_STORAGE_KEY, this.configMap);
+    if (entry.pendingUpgrade) {
+      entry.pendingUpgrade.configChanged = true;
+    } else {
+      this.configMap[pluginId] = merged;
+      saveJsonMap(CONFIG_STORAGE_KEY, this.configMap);
+    }
 
     if (entry.active) {
       const snapshot = structuredClone(merged);
@@ -1015,7 +1160,7 @@ export class PluginManager {
     payload?: unknown,
   ): Promise<void> {
     const entry = this.entries.get(pluginId);
-    if (!entry || !entry.active) return;
+    if (!entry || !this.isAvailable(entry)) return;
     for (const handler of Array.from(entry.actionHandlers)) {
       try {
         await handler(actionId, payload);
@@ -1035,7 +1180,7 @@ export class PluginManager {
     itemId?: string,
   ) {
     const entry = this.entries.get(pluginId);
-    if (!entry || !entry.active) return;
+    if (!entry || !this.isAvailable(entry)) return;
     const ev: OverlayInteractionEvent = { slotId, actionId, itemId };
     for (const listener of Array.from(entry.overlayListeners)) {
       try {
@@ -1064,10 +1209,6 @@ export class PluginManager {
       this.emitSnapshotNow();
       return;
     }
-    if (cmd.type === "set-enabled") {
-      await this.setPluginEnabled(cmd.pluginId, cmd.enabled);
-      return;
-    }
     if (cmd.type === "update-config") {
       this.updatePluginConfig(cmd.pluginId, cmd.patch);
       return;
@@ -1076,17 +1217,34 @@ export class PluginManager {
       await this.invokePluginAction(cmd.pluginId, cmd.actionId, cmd.payload);
       return;
     }
+    if (cmd.type === "install-package") {
+      await this.installPackageBundle(cmd.bundleJson);
+      return;
+    }
+    if (cmd.type === "open-plugins-dir") {
+      await this.bridge.openPluginsDir();
+      return;
+    }
+    await this.inventoryReady;
     if (cmd.type === "rescan-external") {
-      await this.scanExternalPlugins(true);
-      this.emitSnapshotNow();
+      try {
+        await this.scanExternalPlugins();
+        this.emitSnapshotNow();
+      } catch (error) {
+        this.callbacks.onToast?.(`插件扫描失败：${error instanceof Error ? error.message : String(error)}`);
+      }
       return;
     }
-    if (cmd.type === "reload-external") {
-      await this.scanExternalPlugins(true);
-      this.emitSnapshotNow();
-      return;
-    }
-    if (cmd.type === "remove-external") {
+    await this.runPluginMutation(cmd.pluginId, async () => {
+      if (cmd.type === "set-enabled") {
+        await this.setPluginEnabled(cmd.pluginId, cmd.enabled);
+        return;
+      }
+      if (cmd.type === "reload-external") {
+        await this.scanExternalPlugins(true, cmd.pluginId);
+        this.emitSnapshotNow();
+        return;
+      }
       const entry = this.entries.get(cmd.pluginId);
       if (entry && (entry.source === "external" || entry.source === "override")) {
         await this.deactivatePlugin(cmd.pluginId);
@@ -1105,14 +1263,73 @@ export class PluginManager {
         }
         this.emitSnapshotNow();
       }
-      return;
+    }).catch((error) => {
+      this.callbacks.onToast?.(`插件操作失败：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  private async upgradeExternalPlugin(
+    previous: PluginEntry,
+    manifest: PluginManifest,
+    manifestJson: string,
+    entryCode: string,
+  ): Promise<void> {
+    const id = previous.id;
+    const deadline = performance.now() + ACTIVATION_TIMEOUT_MS;
+    let mod: MofliPluginModule;
+    try {
+      if (manifest.minAppVersion !== undefined) {
+        await this.bridge.validatePluginCompatibility(manifest.minAppVersion);
+      }
+      mod = await importExternalEsmModule(entryCode, deadline);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`升级失败，已保留原版本：${reason}`);
     }
-    if (cmd.type === "install-package") {
-      await this.installPackageBundle(cmd.bundleJson);
-      return;
-    }
-    if (cmd.type === "open-plugins-dir") {
-      await this.bridge.openPluginsDir();
+
+    const candidate = this.createExternalEntry(manifest, entryCode, true, previous.dirPath);
+    const pendingUpgrade = { storage: new Map<string, string>(), configChanged: false };
+    candidate.pendingUpgrade = pendingUpgrade;
+    const wasActive = previous.active;
+    try {
+      if (wasActive) await this.deactivatePlugin(id);
+      this.entries.set(id, candidate);
+      await this.activatePlugin(id, mod, deadline);
+      if (!candidate.active || candidate.error) {
+        throw new Error(candidate.error || "新版插件未能启用");
+      }
+
+      // The previous package stays on disk until the new module has activated.
+      const installed = await this.bridge.installExternalPlugin(manifestJson, entryCode);
+      candidate.dirPath = installed.dirPath;
+      candidate.pendingUpgrade = undefined;
+      for (const [key, value] of pendingUpgrade.storage) {
+        try {
+          localStorage.setItem(key, value);
+        } catch {
+          // Keep the same storage quota behavior as PluginContext.storage.set.
+        }
+      }
+      if (pendingUpgrade.configChanged) {
+        this.configMap[id] = candidate.config;
+        saveJsonMap(CONFIG_STORAGE_KEY, this.configMap);
+      }
+      this.enabledMap[id] = true;
+      saveJsonMap(ENABLED_STORAGE_KEY, this.enabledMap);
+    } catch (error) {
+      if (candidate.active) await this.deactivatePlugin(id);
+      this.entries.set(id, previous);
+      if (wasActive) await this.activatePlugin(id);
+      const reason = error instanceof Error ? error.message : String(error);
+      if (wasActive && !previous.active) {
+        throw new Error(`升级失败，旧版文件已保留，但重新启用失败：${previous.error || reason}`);
+      }
+      throw new Error(`升级失败，已保留原版本：${reason}`);
+    } finally {
+      this.emitOverlayCards();
+      this.emitQuickActions();
+      await this.syncGatewayNow();
+      this.emitSnapshotNow();
     }
   }
 
@@ -1132,29 +1349,60 @@ export class PluginManager {
           "无效的插件发布包格式（需要 .mofli-plugin.json 且 format 为 mofli-plugin-v1）",
         );
       }
+      const { entryCode } = parsed;
       const manifestJson = JSON.stringify(parsed.manifest, null, 2);
-      const installed = await this.bridge.installExternalPlugin(
-        manifestJson,
-        parsed.entryCode,
-      );
-      this.enabledMap[installed.id] = true;
-      saveJsonMap(ENABLED_STORAGE_KEY, this.enabledMap);
-      await this.scanExternalPlugins(true);
-      this.emitSnapshotNow();
-      this.callbacks.onToast?.(
-        `已安装插件「${parsed.manifest.name || installed.id}」v${parsed.manifest.version || "1.0.0"}`,
-      );
+      const id = typeof parsed.manifest.id === "string" ? parsed.manifest.id.trim() : "";
+      const result = parseExternalManifest({ id, dirPath: "", manifestJson, entryCode });
+      if ("error" in result) throw new Error(result.error);
+      const { manifest } = result;
+
+      await this.inventoryReady;
+      if (this.pluginMutations.has(id)) throw new Error(`插件「${manifest.name}」正在处理中，请稍后再试`);
+      await this.runPluginMutation(id, async () => {
+        const previous = this.entries.get(id);
+        if (previous) {
+          await this.upgradeExternalPlugin(previous, manifest, manifestJson, entryCode);
+          this.callbacks.onToast?.(`已升级插件「${manifest.name}」v${manifest.version}`);
+          return;
+        }
+        const installed = await this.bridge.installExternalPlugin(
+          manifestJson,
+          entryCode,
+        );
+        try {
+          const entry = this.createExternalEntry(manifest, entryCode, true, installed.dirPath);
+          this.entries.set(id, entry);
+          await this.activatePlugin(id);
+          if (!entry.active || entry.error) {
+            throw new Error(entry.error || "插件未能启用");
+          }
+          this.enabledMap[id] = true;
+        } catch (error) {
+          const entry = this.entries.get(id);
+          if (entry?.active) await this.deactivatePlugin(id, true);
+          if (entry) entry.enabled = false;
+          this.enabledMap[id] = false;
+          this.emitSnapshotNow();
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(`插件包已保存，但未能启用：${reason}`);
+        } finally {
+          saveJsonMap(ENABLED_STORAGE_KEY, this.enabledMap);
+        }
+        await this.syncGatewayNow();
+        this.emitSnapshotNow();
+        this.callbacks.onToast?.(`已安装插件「${manifest.name}」v${manifest.version}`);
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (options?.rethrow) throw err instanceof Error ? err : new Error(message);
       this.callbacks.onToast?.(`导入插件包失败：${message}`);
-      if (options?.rethrow) throw err;
     }
   }
 
   getOverlayCards(): PluginOverlayCard[] {
     const all: PluginOverlayCard[] = [];
     for (const entry of this.entries.values()) {
-      if (!entry.active) continue;
+      if (!this.isAvailable(entry)) continue;
       for (const card of entry.overlayCards.values()) {
         all.push(card);
       }
@@ -1175,7 +1423,7 @@ export class PluginManager {
   getQuickActions(): PluginQuickActionItem[] {
     const out: PluginQuickActionItem[] = [];
     for (const entry of this.entries.values()) {
-      if (!entry.active || entry.quickActions.length === 0) continue;
+      if (!this.isAvailable(entry) || entry.quickActions.length === 0) continue;
       for (const act of entry.quickActions) {
         out.push({
           ...structuredClone(act),
@@ -1201,7 +1449,7 @@ export class PluginManager {
         bundledVersion: entry.bundledDef?.manifest.version,
         manifest: entry.manifest,
         enabled: entry.enabled,
-        active: entry.active,
+        active: this.isAvailable(entry),
         summaryBadge: entry.summaryBadge,
         summaryTone: entry.summaryTone,
         error: entry.error,
@@ -1249,15 +1497,20 @@ export class PluginManager {
     }, 50);
   }
 
-  private async syncGatewayNow() {
-    const routes = Array.from(this.httpRoutes.values()).map((r) => ({
-      pluginId: r.pluginId,
-      route: r.route,
-    }));
-    const mcpTools = Array.from(this.mcpTools.values()).map((t) => ({
-      pluginId: t.pluginId,
-      spec: t.spec,
-    }));
+  private syncGatewayNow(): Promise<void> {
+    const next = this.gatewaySync.then(() => this.publishGatewayRegistry());
+    this.gatewaySync = next.catch(() => {});
+    return next;
+  }
+
+  private async publishGatewayRegistry() {
+    if (this.destroyed || !this.bridge.isTauri) return;
+    const routes = Array.from(this.httpRoutes.values())
+      .filter((route) => this.isAvailable(this.entries.get(route.pluginId)))
+      .map(({ pluginId, route }) => ({ pluginId, route }));
+    const mcpTools = Array.from(this.mcpTools.values())
+      .filter((tool) => this.isAvailable(this.entries.get(tool.pluginId)))
+      .map(({ pluginId, spec }) => ({ pluginId, spec }));
     try {
       const nextInfo = await this.bridge.syncGatewayRegistry(routes, mcpTools);
       const changed =
@@ -1269,7 +1522,7 @@ export class PluginManager {
         // Notify active gateway plugins so their inspector snippets stay in sync with actual port
         for (const entry of this.entries.values()) {
           if (
-            entry.active &&
+            this.isAvailable(entry) &&
             entry.manifest.permissions.includes("gateway:route")
           ) {
             void this.invokePluginAction(entry.id, "__gateway_updated", nextInfo);
@@ -1290,7 +1543,7 @@ export class PluginManager {
   private async dispatchGatewayHttp(req: GatewayHttpRequest) {
     const key = `${req.pluginId}:${req.route.replace(/^\/+/, "")}`;
     const target = this.httpRoutes.get(key);
-    if (!target) {
+    if (!target || !this.isAvailable(this.entries.get(target.pluginId))) {
       await this.bridge
         .respondGatewayHttp(req.requestId, {
           status: 404,
@@ -1322,7 +1575,7 @@ export class PluginManager {
 
   private async dispatchGatewayMcp(req: GatewayMcpCallRequest) {
     const target = this.mcpTools.get(req.toolName);
-    if (!target) {
+    if (!target || !this.isAvailable(this.entries.get(target.pluginId))) {
       await this.bridge
         .respondGatewayMcp(req.requestId, {
           isError: true,
@@ -1361,8 +1614,7 @@ export class PluginManager {
     if (this.snapshotTimer !== null) {
       window.clearTimeout(this.snapshotTimer);
     }
-    for (const id of Array.from(this.entries.keys())) {
-      await this.deactivatePlugin(id);
-    }
+    await Promise.all(this.pluginMutations.values());
+    await Promise.all(Array.from(this.entries.keys(), (id) => this.deactivatePlugin(id)));
   }
 }

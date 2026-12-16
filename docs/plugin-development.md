@@ -99,6 +99,9 @@ npm run plugins:pack -- mofli.health-buddy mofli.pomodoro-focus
 }
 ```
 
+`minAppVersion` 可省略。填写时使用完整的语义版本号（如 `0.2.0`）。
+桌面端按运行中的客户端版本校验。版本不足时拒绝安装或升级，已有版本继续运行。
+
 ### `index.mjs`
 
 ```js

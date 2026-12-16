@@ -1,11 +1,18 @@
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
+
+// Recovery must not inspect a backup while another command is promoting a package.
+static PLUGIN_FILES: Mutex<()> = Mutex::new(());
 
 const MAX_PLUGIN_FILE_BYTES: u64 = 512 * 1024;
 const MOFLI_HOOK_MARKER: &str = "mofli.agent-monitor";
+const PLUGIN_BACKUP_PREFIX: &str = ".mofli-previous-";
+const PLUGIN_STAGING_PREFIX: &str = ".mofli-staging-";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,7 +60,107 @@ fn resolve_plugins_dir(app: &AppHandle) -> Result<PathBuf, String> {
     if !dir.exists() {
         fs::create_dir_all(&dir).map_err(|e| format!("无法创建插件目录: {e}"))?;
     }
+    recover_plugin_packages(&dir).map_err(|e| format!("恢复上次安装的插件失败: {e}"))?;
     Ok(dir)
+}
+
+fn recover_plugin_packages(plugins_dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(plugins_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(folder) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix(PLUGIN_BACKUP_PREFIX))
+        else {
+            continue;
+        };
+        if folder.is_empty() || folder.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let target = plugins_dir.join(folder);
+        if !target.try_exists()? {
+            fs::rename(entry.path(), target)?;
+        } else {
+            // A surviving target means promotion finished before the previous process exited.
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn copy_plugin_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(&target)?;
+            copy_plugin_directory(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        } else {
+            return Err(std::io::Error::other(
+                "插件目录包含非普通文件，无法安全升级",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_plugin_package(
+    target: &Path,
+    entry: &Path,
+    manifest_json: &str,
+    entry_code: &str,
+) -> std::io::Result<()> {
+    let parent = target.parent().expect("plugin directory has a parent");
+    let folder = target
+        .file_name()
+        .expect("plugin directory has a name")
+        .to_string_lossy();
+    let staged = parent.join(format!("{PLUGIN_STAGING_PREFIX}{folder}"));
+    let backup = parent.join(format!("{PLUGIN_BACKUP_PREFIX}{folder}"));
+    let exists = target.try_exists()?;
+    if exists && !fs::symlink_metadata(target)?.is_dir() {
+        return Err(std::io::Error::other("插件目录必须为普通目录"));
+    }
+    if staged.try_exists()? {
+        fs::remove_dir_all(&staged)?;
+    }
+    if backup.try_exists()? {
+        // A completed promotion may have left a backup after an interrupted cleanup.
+        fs::remove_dir_all(&backup)?;
+    }
+    fs::create_dir(&staged)?;
+    let result = (|| {
+        if exists {
+            copy_plugin_directory(target, &staged)?;
+        }
+        let staged_entry = staged.join(entry);
+        if let Some(parent) = staged_entry.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(staged_entry, entry_code)?;
+        fs::write(staged.join("manifest.json"), manifest_json)?;
+
+        if exists {
+            fs::rename(target, &backup)?;
+        }
+        if let Err(error) = fs::rename(&staged, target) {
+            if exists {
+                fs::rename(&backup, target)?;
+            }
+            return Err(error);
+        }
+        if exists {
+            let _ = fs::remove_dir_all(&backup);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(staged);
+    }
+    result
 }
 
 fn is_safe_relative_entry(rel: &str) -> bool {
@@ -87,6 +194,7 @@ fn read_bounded_utf8(path: &Path) -> Result<String, String> {
 
 #[tauri::command]
 pub fn list_external_plugins(app: AppHandle) -> Result<ExternalPluginListResult, String> {
+    let _files = PLUGIN_FILES.lock().map_err(|_| "插件文件操作异常")?;
     let plugins_dir = resolve_plugins_dir(&app)?;
     let mut records = Vec::new();
 
@@ -241,6 +349,23 @@ fn is_valid_plugin_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
+fn ensure_plugin_app_version(current: &Version, required: &str) -> Result<(), String> {
+    let required = required.trim();
+    let required = Version::parse(required.strip_prefix('v').unwrap_or(required))
+        .map_err(|_| "插件清单的 minAppVersion 无效，请使用版本号（如 0.3.0）".to_string())?;
+    if current.cmp_precedence(&required).is_lt() {
+        return Err(format!(
+            "此插件需要 Mofli 桌宠 {required} 或更高版本，当前版本为 {current}。请先更新客户端。"
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn validate_plugin_compatibility(app: AppHandle, min_app_version: String) -> Result<(), String> {
+    ensure_plugin_app_version(&app.package_info().version, &min_app_version)
+}
+
 #[tauri::command]
 pub fn install_external_plugin(
     app: AppHandle,
@@ -266,6 +391,12 @@ pub fn install_external_plugin(
     if !is_valid_plugin_id(plugin_id) {
         return Err("无效的插件 ID（仅支持字母、数字、点、横线与下划线）".to_string());
     }
+    if let Some(required) = parsed.get("minAppVersion") {
+        let required = required
+            .as_str()
+            .ok_or_else(|| "插件清单的 minAppVersion 必须是版本号字符串".to_string())?;
+        ensure_plugin_app_version(&app.package_info().version, required)?;
+    }
 
     let entry_rel = parsed
         .get("entry")
@@ -276,22 +407,66 @@ pub fn install_external_plugin(
     if !is_safe_relative_entry(entry_rel) {
         return Err("插件入口路径不安全".to_string());
     }
-
-    let plugins_dir = resolve_plugins_dir(&app)?;
-    let target_dir = plugins_dir.join(plugin_id);
-    fs::create_dir_all(&target_dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
-
-    let entry_path = target_dir.join(entry_rel);
-    if let Some(parent) = entry_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建插件子目录失败: {e}"))?;
+    let entry_path = Path::new(entry_rel);
+    if entry_path
+        .components()
+        .find_map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .is_none_or(|name| name.eq_ignore_ascii_case("manifest.json"))
+    {
+        return Err("插件入口不能使用 manifest.json".to_string());
     }
 
-    let pretty_manifest = serde_json::to_string_pretty(&parsed)
-        .unwrap_or_else(|_| manifest_json.clone());
-    fs::write(target_dir.join("manifest.json"), format!("{pretty_manifest}\n"))
-        .map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
-    fs::write(&entry_path, entry_code)
-        .map_err(|e| format!("写入插件入口代码失败: {e}"))?;
+    let _files = PLUGIN_FILES.lock().map_err(|_| "插件文件操作异常")?;
+    let plugins_dir = resolve_plugins_dir(&app)?;
+    let mut target_dir = plugins_dir.join(plugin_id);
+    // A locally installed plugin may use a folder name different from its manifest ID.
+    let mut existing = None;
+    for file in fs::read_dir(&plugins_dir)
+        .map_err(|e| format!("读取插件目录失败: {e}"))?
+        .flatten()
+    {
+        if file.file_name().to_string_lossy().starts_with('.') || !file.path().is_dir() {
+            continue;
+        }
+        let path = file.path();
+        let installed_id = read_bounded_utf8(&path.join("manifest.json"))
+            .ok()
+            .and_then(|manifest| serde_json::from_str::<Value>(&manifest).ok())
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_owned)
+            });
+        if installed_id.as_deref() == Some(plugin_id) {
+            if existing.replace(path).is_some() {
+                return Err("发现多个同 ID 的插件目录，无法确定要升级的版本".to_string());
+            }
+        } else if installed_id.is_some()
+            && target_dir
+                .canonicalize()
+                .ok()
+                .is_some_and(|target| path.canonicalize().ok().as_ref() == Some(&target))
+        {
+            return Err("插件目录已被其他 ID 使用".to_string());
+        }
+    }
+    if let Some(path) = existing {
+        target_dir = path;
+    }
+    let pretty_manifest =
+        serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| manifest_json.clone());
+    write_plugin_package(
+        &target_dir,
+        entry_path,
+        &format!("{pretty_manifest}\n"),
+        &entry_code,
+    )
+    .map_err(|e| format!("保存插件包失败: {e}"))?;
 
     Ok(InstallPluginResult {
         id: plugin_id.to_string(),
@@ -305,6 +480,7 @@ pub fn remove_external_plugin(app: AppHandle, plugin_id: String) -> Result<(), S
     if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
         return Err("无效的插件 ID".to_string());
     }
+    let _files = PLUGIN_FILES.lock().map_err(|_| "插件文件操作异常")?;
     let plugins_dir = resolve_plugins_dir(&app)?;
     let entries = fs::read_dir(&plugins_dir).map_err(|e| format!("读取插件目录失败: {e}"))?;
 
@@ -323,6 +499,13 @@ pub fn remove_external_plugin(app: AppHandle, plugin_id: String) -> Result<(), S
             .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(String::from));
 
         if folder_name == clean || manifest_id.as_deref() == Some(clean) {
+            let backup = plugins_dir.join(format!("{PLUGIN_BACKUP_PREFIX}{folder_name}"));
+            if backup
+                .try_exists()
+                .map_err(|e| format!("检查插件备份失败: {e}"))?
+            {
+                fs::remove_dir_all(&backup).map_err(|e| format!("移除插件备份失败: {e}"))?;
+            }
             fs::remove_dir_all(&path).map_err(|e| format!("移除插件目录失败: {e}"))?;
             return Ok(());
         }
@@ -332,7 +515,10 @@ pub fn remove_external_plugin(app: AppHandle, plugin_id: String) -> Result<(), S
 
 #[tauri::command]
 pub fn open_plugins_dir(app: AppHandle) -> Result<(), String> {
-    let dir = resolve_plugins_dir(&app)?;
+    let dir = {
+        let _files = PLUGIN_FILES.lock().map_err(|_| "插件文件操作异常")?;
+        resolve_plugins_dir(&app)?
+    };
     let readme = dir.join("README.txt");
     if !readme.exists() {
         let _ = fs::write(
@@ -607,6 +793,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checks_plugin_minimum_version_by_semver_precedence() {
+        let current = Version::parse("0.3.10+local").unwrap();
+        for required in ["0.2.0", "0.3.9", " v0.3.10 ", "0.3.10+release", "0.3.10-rc.1"] {
+            assert!(ensure_plugin_app_version(&current, required).is_ok());
+        }
+        let error = ensure_plugin_app_version(&current, "0.3.11").unwrap_err();
+        assert!(error.contains("0.3.11") && error.contains("0.3.10+local"));
+
+        let prerelease = Version::parse("0.3.10-rc.2").unwrap();
+        assert!(ensure_plugin_app_version(&prerelease, "0.3.10").is_err());
+        assert!(ensure_plugin_app_version(&prerelease, "0.3.10-rc.10").is_err());
+        assert!(ensure_plugin_app_version(&prerelease, "0.3.10-rc.1").is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_plugin_minimum_versions() {
+        let current = Version::new(0, 3, 0);
+        for required in ["", "0.3", ">=0.3.0", "0.03.0"] {
+            let error = ensure_plugin_app_version(&current, required).unwrap_err();
+            assert!(error.contains("minAppVersion"));
+        }
+    }
+
+    #[test]
     fn rejects_unsafe_plugin_entries() {
         assert!(is_safe_relative_entry("index.mjs"));
         assert!(is_safe_relative_entry("dist/main.js"));
@@ -624,6 +834,70 @@ mod tests {
         assert!(!is_valid_plugin_id("foo..bar"));
         assert!(!is_valid_plugin_id("../escape"));
         assert!(!is_valid_plugin_id("bad/id"));
+    }
+
+    #[test]
+    fn failed_package_write_keeps_previous_files() -> std::io::Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("mofli-plugin-write-test-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let target = root.join("example.plugin");
+            write_plugin_package(&target, Path::new("index.mjs"), "old manifest", "old code")?;
+            fs::write(target.join("notes.txt"), "local file")?;
+            assert!(write_plugin_package(
+                &target,
+                Path::new("notes.txt/index.mjs"),
+                "new manifest",
+                "new code"
+            )
+            .is_err());
+            assert_eq!(
+                fs::read_to_string(target.join("manifest.json"))?,
+                "old manifest"
+            );
+            assert_eq!(fs::read_to_string(target.join("index.mjs"))?, "old code");
+            write_plugin_package(
+                &target,
+                Path::new("src/main.mjs"),
+                "new manifest",
+                "new code",
+            )?;
+            assert_eq!(fs::read_to_string(target.join("src/main.mjs"))?, "new code");
+            assert_eq!(fs::read_to_string(target.join("notes.txt"))?, "local file");
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root);
+        result.and(cleanup)
+    }
+
+    #[test]
+    fn restores_previous_package_after_interrupted_promotion() -> std::io::Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("mofli-plugin-recovery-test-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let target = root.join("example.plugin");
+            let backup = root.join(format!("{PLUGIN_BACKUP_PREFIX}example.plugin"));
+            write_plugin_package(&target, Path::new("index.mjs"), "old manifest", "old code")?;
+            fs::rename(&target, &backup)?;
+            recover_plugin_packages(&root)?;
+            assert_eq!(fs::read_to_string(target.join("index.mjs"))?, "old code");
+            assert!(!backup.exists());
+
+            fs::rename(&target, &backup)?;
+            fs::create_dir(&target)?;
+            fs::write(target.join("index.mjs"), "committed code")?;
+            recover_plugin_packages(&root)?;
+            assert_eq!(
+                fs::read_to_string(target.join("index.mjs"))?,
+                "committed code"
+            );
+            assert!(!backup.exists());
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(&root);
+        result.and(cleanup)
     }
 
     #[test]
