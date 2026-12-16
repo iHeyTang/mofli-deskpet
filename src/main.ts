@@ -18,6 +18,7 @@ import {
   type ControllerCallbacks,
 } from "./pet/controller.js";
 import { PetCrowdCoordinator } from "./pet/crowd.js";
+import { createDesktopPetDrag } from "./pet/desktop-drag.js";
 import {
   MAX_CROWD_PETS,
   allocateNextBuddySlot,
@@ -747,47 +748,9 @@ async function bootstrapBuddyPetWindow(
   appRoot.append(shell);
 
   let pill!: PetHoverPill;
-  let dragActive = false;
-  let dragReady = false;
-  let dragInFlight = false;
-  let pendingDrag: { dx: number; dy: number; vxPx: number; vyPx: number } | null =
-    null;
-  let lastKnownPos = { x: 0, y: 0 };
-
-  const sendDragToCoordinator = (signal: CrowdDragSignal) => {
-    void bridge.emitCrowdEvent("crowd-drag", signal, "main").catch(() => {});
-  };
-
-  const flushDrag = () => {
-    if (!dragActive || !dragReady || dragInFlight || !pendingDrag) return;
-    const next = pendingDrag;
-    pendingDrag = null;
-    dragInFlight = true;
-    void bridge
-      .updatePetDrag(next.dx, next.dy, petId)
-      .then((motion) => {
-        if (!dragActive) return;
-        const x = motion.x ?? lastKnownPos.x;
-        const y = motion.y ?? lastKnownPos.y;
-        lastKnownPos = { x, y };
-        sendDragToCoordinator({
-          id: petId,
-          phase: "move",
-          x,
-          y,
-          vxPx: next.vxPx,
-          vyPx: next.vyPx,
-          wallContact: motion.contact,
-        });
-      })
-      .catch(() => {})
-      .finally(() => {
-        dragInFlight = false;
-        if (dragActive && pendingDrag) {
-          flushDrag();
-        }
-      });
-  };
+  const drag = createDesktopPetDrag(bridge, petId, (signal) =>
+    bridge.emitCrowdEvent("crowd-drag", signal, "main"),
+  );
 
   const controller = new DeskPetController(
     stage,
@@ -797,49 +760,7 @@ async function bootstrapBuddyPetWindow(
       onSnapshot(_snapshot, mode) {
         pill?.setMode(mode);
       },
-      onDragStart() {
-        dragActive = true;
-        dragReady = false;
-        pendingDrag = null;
-        void bridge
-          .beginPetDrag(petId)
-          .then((rect) => {
-            dragReady = true;
-            lastKnownPos = { x: rect.x, y: rect.y };
-            sendDragToCoordinator({
-              id: petId,
-              phase: "start",
-              x: rect.x,
-              y: rect.y,
-              vxPx: 0,
-              vyPx: 0,
-              wallContact: null,
-            });
-            flushDrag();
-          })
-          .catch(() => {
-            dragActive = false;
-          });
-      },
-      onDragMove(dx, dy, vxPx, vyPx) {
-        pendingDrag = { dx, dy, vxPx, vyPx };
-        flushDrag();
-      },
-      onDragEnd(vxPx, vyPx) {
-        dragActive = false;
-        dragReady = false;
-        pendingDrag = null;
-        void bridge.endPetDrag(petId).catch(() => {});
-        sendDragToCoordinator({
-          id: petId,
-          phase: "end",
-          x: lastKnownPos.x,
-          y: lastKnownPos.y,
-          vxPx,
-          vyPx,
-          wallContact: null,
-        });
-      },
+      ...drag,
       onContextMenu() {
         void bridge.openSettingsWindow(undefined, false, petId);
       },
@@ -1024,49 +945,12 @@ async function bootstrapMainPetWindow(
     mainRect?.size ?? currentPetSize,
   );
 
-  let dragActive = false;
-  let dragReady = false;
-  let dragInFlight = false;
-  let pendingDrag: { dx: number; dy: number; vxPx: number; vyPx: number } | null =
-    null;
-  let lastMainPos = {
-    x: crowd.getBody("main")?.x ?? 0,
-    y: crowd.getBody("main")?.y ?? 0,
-  };
-
-  const flushTauriDrag = () => {
-    if (!dragActive || !dragReady || dragInFlight || !pendingDrag) return;
-    const next = pendingDrag;
-    pendingDrag = null;
-    dragInFlight = true;
-    void bridge
-      .updatePetDrag(next.dx, next.dy, "main")
-      .then((motion) => {
-        if (!dragActive) return;
-        const x = motion.x ?? lastMainPos.x;
-        const y = motion.y ?? lastMainPos.y;
-        lastMainPos = { x, y };
-        crowd.handleDrag({
-          id: "main",
-          phase: "move",
-          x,
-          y,
-          vxPx: next.vxPx,
-          vyPx: next.vyPx,
-          wallContact: motion.contact,
-        });
-        if (buddies.length === 0) {
-          controller.setEdgeContact(motion.contact);
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        dragInFlight = false;
-        if (dragActive && pendingDrag) {
-          flushTauriDrag();
-        }
-      });
-  };
+  const drag = createDesktopPetDrag(bridge, "main", (signal) => {
+    crowd.handleDrag(signal);
+    if (buddies.length === 0) {
+      controller.setEdgeContact(signal.wallContact ?? null);
+    }
+  });
 
   controller = new DeskPetController(
     stage,
@@ -1078,49 +962,7 @@ async function bootstrapMainPetWindow(
         bridge.publishTelemetry(snapshot.kpm, snapshot.sessionKeyCount, mode);
         pluginManager?.notifyPetSnapshot(controller.getPluginSnapshot());
       },
-      onDragStart() {
-        dragActive = true;
-        dragReady = false;
-        pendingDrag = null;
-        void bridge
-          .beginPetDrag("main")
-          .then((rect) => {
-            dragReady = true;
-            lastMainPos = { x: rect.x, y: rect.y };
-            crowd.handleDrag({
-              id: "main",
-              phase: "start",
-              x: rect.x,
-              y: rect.y,
-              vxPx: 0,
-              vyPx: 0,
-              wallContact: null,
-            });
-            flushTauriDrag();
-          })
-          .catch(() => {
-            dragActive = false;
-          });
-      },
-      onDragMove(dx, dy, vxPx, vyPx) {
-        pendingDrag = { dx, dy, vxPx, vyPx };
-        flushTauriDrag();
-      },
-      onDragEnd(vxPx, vyPx) {
-        dragActive = false;
-        dragReady = false;
-        pendingDrag = null;
-        void bridge.endPetDrag("main").catch(() => {});
-        crowd.handleDrag({
-          id: "main",
-          phase: "end",
-          x: lastMainPos.x,
-          y: lastMainPos.y,
-          vxPx,
-          vyPx,
-          wallContact: null,
-        });
-      },
+      ...drag,
       onDoubleClick() {
         overlayDock?.toggleQuickTray();
       },

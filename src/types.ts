@@ -134,6 +134,8 @@ export interface WindowMotionEvent {
   vy: number;
   /** Soft-body contact pressure when resting/pressed against a screen edge */
   contact: BodyContactSignal | null;
+  /** The window is far enough past an outer edge to park on release. */
+  parked?: boolean;
 }
 
 export interface DesktopWorkArea {
@@ -164,6 +166,7 @@ export interface CrowdDragSignal {
   vxPx: number;
   vyPx: number;
   wallContact?: BodyContactSignal | null;
+  parked?: boolean;
 }
 
 export interface CrowdDirective {
