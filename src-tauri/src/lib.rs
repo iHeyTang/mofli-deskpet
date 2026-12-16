@@ -266,7 +266,7 @@ struct BodyContactPayload {
     depth: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WindowMotionPayload {
     x: f64,
@@ -274,6 +274,70 @@ struct WindowMotionPayload {
     vx: f64,
     vy: f64,
     contact: Option<BodyContactPayload>,
+    parked: bool,
+}
+
+struct PetDragBounds {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+impl PetDragBounds {
+    fn new(area: &DesktopWorkArea, width: f64, height: f64, allow_partial: bool) -> Self {
+        let (extra_x, extra_top, extra_bottom) = if allow_partial {
+            // Keep at least 58% of each axis in the work area, including at a corner.
+            (width * 0.42, height * 0.42, height * 0.42)
+        } else {
+            (
+                (width * 0.14).clamp(18.0, 38.0),
+                (height * 0.11).clamp(14.0, 32.0),
+                (height * 0.08).clamp(10.0, 24.0),
+            )
+        };
+        let min_x = area.x - extra_x;
+        let min_y = area.y - extra_top;
+        Self {
+            min_x,
+            max_x: (area.x + area.width - width + extra_x).max(min_x),
+            min_y,
+            max_y: (area.y + area.height - height + extra_bottom).max(min_y),
+        }
+    }
+
+    fn contains(&self, x: f64, y: f64) -> bool {
+        // Native positioning rounds to the nearest logical point.
+        x >= self.min_x - 0.5
+            && x <= self.max_x + 0.5
+            && y >= self.min_y - 0.5
+            && y <= self.max_y + 0.5
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_pet_drag_keeps_a_grabbable_region_at_every_corner() {
+    let area = DesktopWorkArea {
+        x: -1080.0,
+        y: 28.0,
+        width: 1080.0,
+        height: 1700.0,
+    };
+    for scale in [0.65, 1.0, 1.8] {
+        let size = BASE_WINDOW_W * scale;
+        let bounds = PetDragBounds::new(&area, size, size, true);
+        let standard = PetDragBounds::new(&area, size, size, false);
+        for x in [bounds.min_x, bounds.max_x] {
+            for y in [bounds.min_y, bounds.max_y] {
+                let visible_width = (x + size).min(area.x + area.width) - x.max(area.x);
+                let visible_height = (y + size).min(area.y + area.height) - y.max(area.y);
+                assert!(visible_width >= size * 0.57 && visible_width < size);
+                assert!(visible_height >= size * 0.57 && visible_height < size);
+                assert!(!standard.contains(x, y));
+            }
+        }
+    }
 }
 
 fn has_updater_configured(app: &AppHandle) -> bool {
@@ -899,8 +963,19 @@ fn set_main_overlay_insets(
                 let my = wa.position.y as f64 / ms;
                 let mw = wa.size.width as f64 / ms;
                 let mh = wa.size.height as f64 / ms;
-                new_x = new_x.clamp(mx + 4.0, (mx + mw - target_w - 4.0).max(mx + 4.0));
-                new_y = new_y.clamp(my + 4.0, (my + mh - target_h + 16.0).max(my + 4.0));
+                let area = DesktopWorkArea {
+                    x: mx,
+                    y: my,
+                    width: mw,
+                    height: mh,
+                };
+                let standard =
+                    PetDragBounds::new(&area, BASE_WINDOW_W * scale, BASE_WINDOW_H * scale, false);
+                // Resizing a plugin overlay must preserve a pet parked beyond the usual drag range.
+                if !cfg!(target_os = "macos") || standard.contains(pet_x, pet_y) {
+                    new_x = new_x.clamp(mx + 4.0, (mx + mw - target_w - 4.0).max(mx + 4.0));
+                    new_y = new_y.clamp(my + 4.0, (my + mh - target_h + 16.0).max(my + 4.0));
+                }
             }
             let _ = win.set_position(LogicalPosition::new(new_x.round(), new_y.round()));
         }
@@ -1427,7 +1502,7 @@ fn begin_pet_drag(app: AppHandle, window_id: Option<String>) -> Result<CrowdWind
 
 /// Real-time 60fps non-blocking pet window drag:
 /// - Moves the window directly without triggering macOS's modal `performWindowDragWithEvent:` loop
-/// - Clamps cleanly to the active monitor's `work_area()` (respecting Menu Bar & Dock)
+/// - Keeps a grabbable portion in the active monitor's work area at an outer edge
 /// - Converts edge overshoot into smooth soft-body mochi squish (`contact.depth` 0..0.92)
 #[tauri::command]
 fn update_pet_drag(
@@ -1440,42 +1515,18 @@ fn update_pet_drag(
         .filter(|s| is_valid_pet_window(s))
         .unwrap_or_else(|| "main".to_string());
     let Some(win) = app.get_webview_window(&id) else {
-        return Ok(WindowMotionPayload {
-            x: 0.0,
-            y: 0.0,
-            vx: 0.0,
-            vy: 0.0,
-            contact: None,
-        });
+        return Ok(WindowMotionPayload::default());
     };
 
     let (desired_x, desired_y, win_w, win_h, vx, vy) = {
         let Some(state) = app.try_state::<PetDragState>() else {
-            return Ok(WindowMotionPayload {
-                x: 0.0,
-                y: 0.0,
-                vx: 0.0,
-                vy: 0.0,
-                contact: None,
-            });
+            return Ok(WindowMotionPayload::default());
         };
         let Ok(mut guard) = state.active.lock() else {
-            return Ok(WindowMotionPayload {
-                x: 0.0,
-                y: 0.0,
-                vx: 0.0,
-                vy: 0.0,
-                contact: None,
-            });
+            return Ok(WindowMotionPayload::default());
         };
         let Some(origin) = guard.get_mut(&id) else {
-            return Ok(WindowMotionPayload {
-                x: 0.0,
-                y: 0.0,
-                vx: 0.0,
-                vy: 0.0,
-                contact: None,
-            });
+            return Ok(WindowMotionPayload::default());
         };
 
         let target_x = origin.start_x + dx;
@@ -1512,6 +1563,7 @@ fn update_pet_drag(
     let mut clamped_x = desired_x;
     let mut clamped_y = desired_y;
     let mut contact: Option<BodyContactPayload> = None;
+    let mut parked = false;
 
     if let Some(mon) = active_mon {
         let ms = mon.scale_factor().max(1.0);
@@ -1521,39 +1573,51 @@ fn update_pet_drag(
         let ww = wa.size.width as f64 / ms;
         let wh = wa.size.height as f64 / ms;
 
-        // Check whether another display exists adjacent to each edge so multi-monitor dragging stays seamless
-        let has_left_mon = monitors.iter().any(|m| {
-            let s = m.scale_factor().max(1.0);
-            let mx = m.position().x as f64 / s;
-            let mw = m.size().width as f64 / s;
-            (mx + mw) <= wx + 8.0
-        });
-        let has_right_mon = monitors.iter().any(|m| {
-            let s = m.scale_factor().max(1.0);
-            let mx = m.position().x as f64 / s;
-            mx >= wx + ww - 8.0
-        });
-        let has_top_mon = monitors.iter().any(|m| {
-            let s = m.scale_factor().max(1.0);
-            let my = m.position().y as f64 / s;
-            let mh = m.size().height as f64 / s;
-            (my + mh) <= wy + 8.0
-        });
-        let has_bottom_mon = monitors.iter().any(|m| {
-            let s = m.scale_factor().max(1.0);
-            let my = m.position().y as f64 / s;
-            my >= wy + wh - 8.0
-        });
+        let area = DesktopWorkArea {
+            x: wx,
+            y: wy,
+            width: ww,
+            height: wh,
+        };
+        let allow_partial = cfg!(target_os = "macos");
 
-        // Allow slight transparent-padding overhang so the pet's visible body presses flush against the bezel
-        let overhang_x = (win_w * 0.14).clamp(18.0, 38.0);
-        let overhang_top = (win_h * 0.11).clamp(14.0, 32.0);
-        let overhang_bottom = (win_h * 0.08).clamp(10.0, 24.0);
+        let screen_x = mon.position().x as f64 / ms;
+        let screen_y = mon.position().y as f64 / ms;
+        let screen_right = screen_x + mon.size().width as f64 / ms;
+        let screen_bottom = screen_y + mon.size().height as f64 / ms;
+        let mut has_left_mon = false;
+        let mut has_right_mon = false;
+        let mut has_top_mon = false;
+        let mut has_bottom_mon = false;
+        for other in &monitors {
+            let other_scale = other.scale_factor().max(1.0);
+            let x = other.position().x as f64 / other_scale;
+            let y = other.position().y as f64 / other_scale;
+            let right = x + other.size().width as f64 / other_scale;
+            let bottom = y + other.size().height as f64 / other_scale;
 
-        let min_x = wx - overhang_x;
-        let max_x = (wx + ww - win_w + overhang_x).max(min_x);
-        let min_y = wy - overhang_top;
-        let max_y = (wy + wh - win_h + overhang_bottom).max(min_y);
+            if allow_partial {
+                // Suppress an outer edge only along a shared portion of two physical displays.
+                let same_row = cy >= y && cy < bottom;
+                let same_column = cx >= x && cx < right;
+                has_left_mon |= same_row && (right - screen_x).abs() <= 1.0;
+                has_right_mon |= same_row && (x - screen_right).abs() <= 1.0;
+                has_top_mon |= same_column && (bottom - screen_y).abs() <= 1.0;
+                has_bottom_mon |= same_column && (y - screen_bottom).abs() <= 1.0;
+            } else {
+                has_left_mon |= right <= wx + 8.0;
+                has_right_mon |= x >= wx + ww - 8.0;
+                has_top_mon |= bottom <= wy + 8.0;
+                has_bottom_mon |= y >= wy + wh - 8.0;
+            }
+        }
+
+        let PetDragBounds {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        } = PetDragBounds::new(&area, win_w, win_h, allow_partial);
 
         let mut nx = 0.0_f64;
         let mut ny = 0.0_f64;
@@ -1595,6 +1659,14 @@ fn update_pet_drag(
                 depth: max_depth,
             });
         }
+
+        if allow_partial {
+            let standard = PetDragBounds::new(&area, win_w, win_h, false);
+            parked = (!has_left_mon && clamped_x < standard.min_x - 0.5)
+                || (!has_right_mon && clamped_x > standard.max_x + 0.5)
+                || (!has_top_mon && clamped_y < standard.min_y - 0.5)
+                || (!has_bottom_mon && clamped_y > standard.max_y + 0.5);
+        }
     }
 
     let (extra_left, _extra_right, extra_top) = if id == "main" {
@@ -1612,6 +1684,7 @@ fn update_pet_drag(
         vx,
         vy,
         contact,
+        parked,
     })
 }
 

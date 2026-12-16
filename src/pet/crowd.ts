@@ -33,6 +33,8 @@ export interface CrowdCoordinatorOptions {
   localPetId?: string;
 }
 
+type CrowdBody = PetCrowdBody & { parked?: boolean };
+
 function contactSignature(list: readonly BodyContactSignal[]): string {
   if (list.length === 0) return "";
   return list
@@ -55,7 +57,7 @@ function contactSignature(list: readonly BodyContactSignal[]): string {
  * - temporary focus glance while dragging any pet & centroid group-greet huddles
  */
 export class PetCrowdCoordinator {
-  private bodies: PetCrowdBody[] = [];
+  private bodies: CrowdBody[] = [];
   private workArea: DesktopWorkArea;
   private options: CrowdCoordinatorOptions;
   private callbacks: PetCrowdHostCallbacks;
@@ -140,6 +142,10 @@ export class PetCrowdCoordinator {
     const bounds = this.computeBounds(size);
     const moved: CrowdMoveUpdate[] = [];
     for (const b of this.bodies) {
+      if (b.parked) {
+        b.parked = false;
+        b.dragged = false;
+      }
       b.size = size;
       const maxX = Math.max(bounds.minX, bounds.maxX - b.size);
       const maxY = Math.max(bounds.minY, bounds.maxY - b.size);
@@ -249,6 +255,10 @@ export class PetCrowdCoordinator {
 
       for (let i = 0; i < n; i++) {
         const b = this.bodies[i]!;
+        if (b.parked) {
+          b.parked = false;
+          b.dragged = false;
+        }
         const row = i < cols ? 0 : 1;
         const colInRow = row === 0 ? i : i - cols;
         const rowOffset = row === 1 ? Math.round(gapX * 0.45) : 0;
@@ -381,8 +391,9 @@ export class PetCrowdCoordinator {
       return;
     }
 
-    // Drag release: transfer flick momentum if flicked intentionally!
-    body.dragged = false;
+    // The solver keeps the position of a dragged body fixed, including a parked pet.
+    body.parked = signal.parked ?? body.parked;
+    body.dragged = Boolean(body.parked);
     body.wallContact = null;
     if (this.activeDragId === signal.id) {
       this.activeDragId = null;
@@ -393,6 +404,15 @@ export class PetCrowdCoordinator {
     };
     this.dragVelocities.delete(signal.id);
 
+    if (body.parked) {
+      body.x = signal.x;
+      body.y = signal.y;
+      body.vx = 0;
+      body.vy = 0;
+      return;
+    }
+
+    // Drag release: transfer flick momentum if flicked intentionally!
     const speed = Math.hypot(storedVel.vxPx, storedVel.vyPx);
     if (speed > 260) {
       // Smooth elastic flick into billiard collisions / wall bounce
