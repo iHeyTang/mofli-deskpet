@@ -247,6 +247,7 @@ fn status_reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "OK",
     }
@@ -565,6 +566,14 @@ async fn handle_connection(
         return;
     }
 
+    let studio_req = matches!(
+        req.path.as_str(),
+        "/api/studio/import" | "/api/studio/equip" | "/api/vault/sync"
+    );
+    let studio_ready = app
+        .try_state::<crate::PendingStudioImportsState>()
+        .is_some_and(|state| state.ready.load(Ordering::Acquire));
+
     if req.path == "/health" && req.method == "GET" {
         let (port, routes, tools) = {
             let guard = inner.lock().unwrap();
@@ -582,18 +591,33 @@ async fn handle_connection(
         };
         write_json(
             &mut stream,
-            200,
+            if studio_ready { 200 } else { 503 },
             &json!({
                 "ok": true,
                 "app": "mofli-deskpet",
                 "version": app.package_info().version.to_string(),
                 "port": port,
+                "ready": studio_ready,
                 "studioImport": true,
                 "studioEquip": true,
                 "vaultSync": true,
                 "routes": routes,
                 "mcpTools": tools
             }),
+        )
+        .await;
+        return;
+    }
+
+    if studio_req
+        && req.method == "POST"
+        && !studio_ready
+        && req.origin.as_deref().is_none_or(crate::hosts::is_allowed_studio_origin)
+    {
+        write_json(
+            &mut stream,
+            503,
+            &json!({ "ok": false, "error": "本地 Mofli 正在启动，请稍后重试。" }),
         )
         .await;
         return;

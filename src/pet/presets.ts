@@ -1536,11 +1536,18 @@ export function suggestPresetName(settings: DeskSettings): string {
 export function upsertSavedPreset(
   settings: DeskSettings,
   rawName: string,
+  vaultItemId?: string,
 ): { next: DeskSettings; saved: SavedAppearancePreset; updated: boolean } {
   const name = rawName.trim() || suggestPresetName(settings);
-  const existing = settings.savedPresets.find((p) => p.name === name);
+  const vaultPresetPrefix = "vault-";
+  const vaultPresetId = vaultItemId ? `${vaultPresetPrefix}${vaultItemId}` : undefined;
+  const existing = settings.savedPresets.find((preset) =>
+    vaultPresetId
+      ? preset.id === vaultPresetId
+      : preset.name === name && !preset.id.startsWith(vaultPresetPrefix),
+  );
   const saved: SavedAppearancePreset = {
-    id: existing?.id ?? `user-${Date.now().toString(36)}`,
+    id: existing?.id ?? vaultPresetId ?? `user-${Date.now().toString(36)}`,
     name,
     skinId: settings.skinId,
     shape: settings.shape,
