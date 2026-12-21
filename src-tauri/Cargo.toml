@@ -1,6 +1,6 @@
 [package]
 name = "mofli-deskpet"
-version = "0.3.2"
+version = "0.3.3"
 description = "Mofli cross-platform desktop pet with reactive keyboard and mouse accessories"
 authors = ["Mofli"]
 license = "MIT"
@@ -31,8 +31,13 @@ tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+same-file = "1"
+windows-registry = "0.6"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+same-file = "1"

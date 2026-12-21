@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod autostart;
 mod gateway;
 mod hosts;
 mod input;
@@ -805,7 +807,13 @@ fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
-        return app.autolaunch().is_enabled().map_err(|e| e.to_string());
+        let enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if enabled {
+            return autostart::targets_current_exe(&app.package_info().name)
+                .map_err(|e| e.to_string());
+        }
+        return Ok(enabled);
     }
     #[cfg(not(desktop))]
     {
@@ -825,7 +833,7 @@ fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> 
         } else {
             manager.disable().map_err(|e| e.to_string())?;
         }
-        return manager.is_enabled().map_err(|e| e.to_string());
+        return get_autostart_enabled(app);
     }
     #[cfg(not(desktop))]
     {
