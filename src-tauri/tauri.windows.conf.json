@@ -1,5 +1,10 @@
 {
   "bundle": {
-    "publisher": "mofli"
+    "publisher": "mofli",
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    }
   }
 }

@@ -2141,10 +2141,11 @@ dependencies = [
 
 [[package]]
 name = "mofli-deskpet"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "reqwest",
  "rustls",
+ "same-file",
  "semver",
  "serde",
  "serde_json",
@@ -2157,6 +2158,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "url",
+ "windows-registry",
  "windows-sys 0.59.0",
 ]
 
